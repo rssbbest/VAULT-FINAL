@@ -1,0 +1,37 @@
+{
+  "entities": {
+    "userProfile": {
+      "title": "User Profile",
+      "description": "Basic profile written on sign-in",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid"]
+    },
+    "watchlistItem": {
+      "title": "Watchlist Item",
+      "description": "A user's watched stock. Intentionally contains ONLY the ticker symbol and metadata about when it was added — no price, ratio, or other market data is ever persisted here. All market data is fetched live from server.ts at render time so it can never go stale or drift from the real source.",
+      "type": "object",
+      "properties": {
+        "symbol": { "type": "string", "description": "NSE ticker symbol, e.g. RELIANCE" },
+        "userId": { "type": "string" },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["symbol", "userId"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "userProfile",
+      "description": "User profile, written once on sign-in"
+    },
+    "/users/{userId}/watchlist/{symbol}": {
+      "schema": "watchlistItem",
+      "description": "User-specific watchlist of ticker symbols only"
+    }
+  }
+}

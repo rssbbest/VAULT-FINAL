@@ -1,0 +1,307 @@
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=Source+Sans+3:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Source Sans 3", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Vault palette — warm ledger paper, not generic SaaS blue/slate */
+  --color-paper: #F7F5EF;
+  --color-paper-raised: #FCFBF7;
+  --color-ink: #0B0E14;
+  --color-ink-soft: #5B5648;
+  --color-rule: #DCD7C8;
+  --color-rule-strong: #C8C2AE;
+  --color-ledger-green: #1F6F50;
+  --color-ledger-green-soft: #E7F0EA;
+  --color-brick: #9A2B2B;
+  --color-brick-soft: #F6E9E7;
+  --color-brass: #B8932A;
+  --color-brass-soft: #F5EDD8;
+}
+
+body {
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+}
+
+h1, h2, h3, h4, h5 {
+  font-family: var(--font-display);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-tape {
+  font-family: var(--font-mono);
+  font-feature-settings: "tnum" 1;
+}
+
+/* Hairline rule, ledger-style, instead of soft drop shadows everywhere */
+.rule-line {
+  border-color: var(--color-rule);
+}
+
+/* Subtle paper grain so flat fills don't feel like sterile SaaS panels */
+.paper-grain {
+  background-image:
+    radial-gradient(circle at 1px 1px, rgba(11,14,20,0.035) 1px, transparent 0);
+  background-size: 14px 14px;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fadeIn {
+  animation: fadeIn 0.25s ease-out;
+}
+
+@keyframes stampIn {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+.animate-stampIn {
+  animation: stampIn 0.3s ease-out;
+}
+
+/* Custom scrollbar matched to the paper theme */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: var(--color-paper);
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--color-rule-strong);
+  border-radius: 4px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ink-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fadeIn, .animate-stampIn {
+    animation: none;
+  }
+}
+
+/* Footer input transparency helpers */
+.bg-white\/8 {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+.bg-white\/12 {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+/* Smooth chart transitions */
+svg path {
+  transition: opacity 0.15s ease;
+}
+
+/* Footer link hover */
+footer a {
+  transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+/* ── Coin floating animation ─────────────────────────────────────── */
+@keyframes coinFloat {
+  0%, 100% {
+    transform: translateY(0px) rotateY(0deg) rotateX(8deg);
+    filter: drop-shadow(0 8px 16px rgba(184,147,42,0.35)) drop-shadow(0 2px 6px rgba(0,0,0,0.18));
+  }
+  25% {
+    transform: translateY(-6px) rotateY(15deg) rotateX(8deg);
+    filter: drop-shadow(0 14px 24px rgba(184,147,42,0.45)) drop-shadow(0 4px 10px rgba(0,0,0,0.22));
+  }
+  50% {
+    transform: translateY(-10px) rotateY(0deg) rotateX(12deg);
+    filter: drop-shadow(0 18px 30px rgba(184,147,42,0.5)) drop-shadow(0 6px 14px rgba(0,0,0,0.25));
+  }
+  75% {
+    transform: translateY(-6px) rotateY(-15deg) rotateX(8deg);
+    filter: drop-shadow(0 14px 24px rgba(184,147,42,0.45)) drop-shadow(0 4px 10px rgba(0,0,0,0.22));
+  }
+}
+
+@keyframes coinGlow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(184,147,42,0), 0 8px 20px rgba(184,147,42,0.3), 0 2px 8px rgba(0,0,0,0.15); }
+  50% { box-shadow: 0 0 0 6px rgba(184,147,42,0.08), 0 20px 36px rgba(184,147,42,0.55), 0 6px 16px rgba(0,0,0,0.22); }
+}
+
+.coin-float {
+  animation: coinFloat 3.8s ease-in-out infinite;
+  transform-style: preserve-3d;
+  perspective: 600px;
+  will-change: transform, filter;
+}
+
+.coin-glow {
+  animation: coinGlow 3.8s ease-in-out infinite;
+  border-radius: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coin-float, .coin-glow { animation: none; }
+}
+
+/* ── Coin toss on load ───────────────────────────────────────────── */
+@keyframes coinToss {
+  0%   { transform: translateY(0) rotateY(0deg) scale(1); }
+  15%  { transform: translateY(-60px) rotateY(180deg) scale(1.12); }
+  30%  { transform: translateY(-90px) rotateY(360deg) scale(1.18); }
+  50%  { transform: translateY(-60px) rotateY(540deg) scale(1.12); }
+  70%  { transform: translateY(-20px) rotateY(680deg) scale(1.05); }
+  85%  { transform: translateY(4px) rotateY(710deg) scale(0.98); }
+  92%  { transform: translateY(-4px) rotateY(718deg) scale(1.01); }
+  100% { transform: translateY(0) rotateY(720deg) scale(1); }
+}
+
+@keyframes coinTossGlow {
+  0%,100% { filter: drop-shadow(0 4px 12px rgba(184,147,42,0.3)); }
+  30%      { filter: drop-shadow(0 24px 40px rgba(184,147,42,0.7)) drop-shadow(0 0 20px rgba(184,147,42,0.5)); }
+  70%      { filter: drop-shadow(0 12px 20px rgba(184,147,42,0.45)); }
+}
+
+.coin-toss {
+  animation: coinToss 1.4s cubic-bezier(0.25, 0.46, 0.45, 0.94) forwards,
+             coinTossGlow 1.4s ease-in-out forwards;
+  transform-style: preserve-3d;
+  will-change: transform, filter;
+}
+
+/* ── Vault door SVG illustration ────────────────────────────────── */
+@keyframes vaultDoorOpen {
+  0%   { transform: perspective(800px) rotateY(0deg); }
+  100% { transform: perspective(800px) rotateY(-28deg); }
+}
+@keyframes vaultHandleRotate {
+  0%   { transform: rotate(0deg); }
+  60%  { transform: rotate(120deg); }
+  100% { transform: rotate(120deg); }
+}
+@keyframes vaultGearSpin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+@keyframes vaultShine {
+  0%,100% { opacity: 0.08; }
+  50%      { opacity: 0.22; }
+}
+
+.vault-door-open { animation: vaultDoorOpen 1.2s 0.4s cubic-bezier(0.23,1,0.32,1) forwards; }
+.vault-handle-spin { animation: vaultHandleRotate 1.6s 0.2s cubic-bezier(0.23,1,0.32,1) forwards; }
+.vault-gear { animation: vaultGearSpin 4s linear infinite; transform-origin: center; }
+.vault-gear-rev { animation: vaultGearSpin 3s linear infinite reverse; transform-origin: center; }
+.vault-shine { animation: vaultShine 3s ease-in-out infinite; }
+
+/* ── Vault door hover lift ───────────────────────────────────────── */
+.vault-hero-coin:hover .coin-float { animation-play-state: paused; transform: translateY(-4px) scale(1.06); }
+
+/* ── Email auth form ─────────────────────────────────────────────── */
+@keyframes formSlideIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.form-slide-in { animation: formSlideIn 0.22s ease-out forwards; }
+
+/* ── Dark mode ───────────────────────────────────────────────────────────
+   Theme is controlled via `data-theme="dark" | "light"` on <html>, set by
+   the toggle button in App.tsx (persisted to localStorage as "vault-theme").
+   Until the person picks explicitly, [data-theme] is absent and we fall
+   back to their OS preference via the media query below.
+   ────────────────────────────────────────────────────────────────────── */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-paper: #0F1117;
+    --color-paper-raised: #161B24;
+    --color-ink: #EAE6DD;
+    --color-ink-soft: #9A9284;
+    --color-rule: #252B37;
+    --color-rule-strong: #323947;
+    --color-ledger-green: #2D9467;
+    --color-ledger-green-soft: #0F2B1F;
+    --color-brick: #C04040;
+    --color-brick-soft: #2B1212;
+    --color-brass: #D4A832;
+    --color-brass-soft: #2B2108;
+  }
+  :root:not([data-theme="light"]) header { background: rgba(15,17,23,0.96) !important; }
+}
+
+:root[data-theme="dark"] {
+  --color-paper: #0F1117;
+  --color-paper-raised: #161B24;
+  --color-ink: #EAE6DD;
+  --color-ink-soft: #9A9284;
+  --color-rule: #252B37;
+  --color-rule-strong: #323947;
+  --color-ledger-green: #2D9467;
+  --color-ledger-green-soft: #0F2B1F;
+  --color-brick: #C04040;
+  --color-brick-soft: #2B1212;
+  --color-brass: #D4A832;
+  --color-brass-soft: #2B2108;
+}
+:root[data-theme="dark"] header { background: rgba(15,17,23,0.96) !important; }
+
+body { background-color: var(--color-paper); color: var(--color-ink); transition: background-color 0.2s ease, color 0.2s ease; }
+.custom-scrollbar::-webkit-scrollbar-track { background: var(--color-paper); }
+.custom-scrollbar::-webkit-scrollbar-thumb { background: var(--color-rule-strong); }
+
+/* ── Theme toggle switch ─────────────────────────────────────────────── */
+.theme-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 44px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-raised);
+  cursor: pointer;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+  flex-shrink: 0;
+}
+.theme-toggle .theme-toggle-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--color-ink);
+  color: var(--color-paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.2s ease;
+}
+:root[data-theme="dark"] .theme-toggle .theme-toggle-knob { transform: translateX(18px); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .theme-toggle .theme-toggle-knob { transform: translateX(18px); }
+}
+
+/* ── Mobile bottom nav bar ───────────────────────────────────────── */
+.mobile-bottom-nav {
+  display: none;
+}
+@media (max-width: 640px) {
+  .mobile-bottom-nav {
+    display: flex;
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 50;
+    background: var(--color-ink);
+    border-top: 1px solid rgba(255,255,255,0.08);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  /* Push main content above the bottom nav */
+  main.vault-main { padding-bottom: 60px; }
+}

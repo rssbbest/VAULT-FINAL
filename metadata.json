@@ -1,0 +1,6 @@
+{
+  "name": "Vault",
+  "description": "Track NSE-listed stocks with live prices, real exchange filings, and a transparent price-momentum Ratometer — built only from verifiable market data.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
