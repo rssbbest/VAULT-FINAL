@@ -3057,6 +3057,15 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
   }
 
   // --- Attempt 1: Finnhub basic financials (primary, keyed API) -----------
+  async function bounded<T>(task: Promise<T>, ms: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([task, new Promise<never>((_,reject) => {
+        timer = setTimeout(() => reject(new Error('Provider timed out')), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+
   async function tryFinnhubFundamentals(sym: string) {
     const url = `https://finnhub.io/api/v1/stock/metric?symbol=${encodeURIComponent(sym)}&metric=all&token=${FINNHUB_API_KEY}`;
     const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
@@ -3085,9 +3094,9 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
 
   try {
     let fundamentals: any = null;
-    for (const trySymbol of [`${symbol}.NS`]) {
+    if (FINNHUB_API_KEY) for (const trySymbol of [`${symbol}.NS`]) {
       try {
-        const f = await tryFinnhubFundamentals(trySymbol);
+        const f = await bounded(tryFinnhubFundamentals(trySymbol), 3000);
         const hasAnyValue = Object.values(f).some(v => v !== null);
         if (hasAnyValue) { fundamentals = f; break; }
       } catch { /* try next variant */ }
@@ -3126,23 +3135,8 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
   }
 
   try {
-    let auth = await getYahooCrumb();
-    let data: any;
-    try {
-      data = await tryYahooQuoteSummary(auth);
-    } catch (err: any) {
-      // Crumb may have gone stale server-side even within our TTL window —
-      // mint a fresh one once and retry before giving up on Yahoo entirely.
-      if (err.status === 401 && auth) {
-        yahooCrumb = '';
-        yahooCrumbFetchedAt = 0;
-        auth = await getYahooCrumb();
-        data = await tryYahooQuoteSummary(auth);
-      } else {
-        throw err;
-      }
-    }
-
+    const auth = await bounded(getYahooCrumb(), 2500);
+    const data = await bounded(tryYahooQuoteSummary(auth), 3500);
     const result = data.quoteSummary?.result?.[0];
     if (!result) throw new Error('No data');
 
@@ -3189,7 +3183,7 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
   // figures for every NSE-listed symbol, including ones Yahoo skips.
   try {
     const nseUrl = `https://www.nseindia.com/api/quote-equity?symbol=${encodeURIComponent(symbol)}`;
-    const data: any = await fetchNse(nseUrl);
+    const data: any = await bounded(fetchNse(nseUrl), 4000);
 
     const priceInfo = data?.priceInfo || {};
     const metadata = data?.metadata || {};
@@ -3240,6 +3234,23 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
     return res.json(nseResult);
   } catch (error: any) {
     console.error(`NSE fundamentals fallback also failed for ${symbol}:`, error.message);
+    try {
+      const response = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/' +
+        encodeURIComponent(ticker) + '?interval=1d&range=5d',
+        {headers:BROWSER_HEADERS, signal:AbortSignal.timeout(3500)});
+      if (!response.ok) throw new Error('Chart unavailable');
+      const meta = (await response.json()).chart?.result?.[0]?.meta;
+      const high = meta?.fiftyTwoWeekHigh, low = meta?.fiftyTwoWeekLow;
+      if (meta?.symbol === ticker && meta?.currency === 'INR' && Number.isFinite(high) &&
+          Number.isFinite(low) && low > 0 && high >= low) {
+        const partial = {symbol, success:true, partial:true, source:'yahoo-chart',
+          note:'Only the 52-week range is available. Financial ratios and company accounts could not be retrieved.',
+          fundamentals:{week52High:high,week52Low:low,peRatio:null,forwardPE:null,eps:null,
+            marketCap:null,bookValue:null,dividendYield:null,pbRatio:null,avgVolume:null,
+            debtToEquity:null,roe:null,roce:null,revenueGrowth:null,grossMargins:null,currentRatio:null}};
+        return res.json(partial);
+      }
+    } catch { /* No reliable partial result. */ }
     return res.status(502).json({ symbol, fundamentals: null, success: false, error: 'Fundamentals are temporarily unavailable from Finnhub, Yahoo Finance, and NSE. Please try again shortly.' });
   }
 });

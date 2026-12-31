@@ -109,6 +109,7 @@ function MetricTile({ label, value, highlight, tone }: { label: string; value: s
 }
 
 const FUND_SOURCE_LABEL: Record<string, string> = {
+  'yahoo-chart': 'Yahoo Finance (partial)',
   finnhub: 'Finnhub',
   'yahoo-finance': 'Yahoo Finance',
   nse: 'NSE',
@@ -414,7 +415,7 @@ function FundamentalsTechnicalsPanel({
             <FundamentalsGrid fundamentals={fundamentals} />
             <div className="flex items-center justify-between flex-wrap gap-1 pt-1 border-t rule-line">
               <p className="text-[11px] text-[var(--color-ink-soft)] leading-relaxed">
-                {fundamentalsNote || `Live fundamentals for ${symbol}, fetched in real time — no figures are estimated.`}
+                {fundamentalsNote || `Provider data for ${symbol} may be delayed. Missing values are shown as —.`}
               </p>
               {fundamentalsSource && (
                 <span className="text-[10px] font-tape text-[var(--color-ink-soft)] bg-[var(--color-rule)] px-2 py-0.5 rounded uppercase tracking-wide shrink-0">
