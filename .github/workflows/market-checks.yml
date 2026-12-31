@@ -1,0 +1,23 @@
+name: Market checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+      - run: npm ci --include=dev
+      - run: node market.test.mjs
+      - run: npm run build
+      - name: Smoke test compiled server
+        run: |
+          PORT=4141 NODE_ENV=production npm start &
+          curl --retry-connrefused --retry 5 -fsS http://localhost:4141/api/health | grep '"ok":true'
+          curl -fsS http://localhost:4141/ | grep -i '<html'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4141/api/missing)" = 404
+      - run: npm run lint
