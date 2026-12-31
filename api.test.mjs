@@ -15,6 +15,7 @@ globalThis.fetch = async input => {
   }
   if (url.pathname.startsWith('/v8/finance/chart/')) {
     return Response.json({chart:{result:[{
+      meta:{symbol:'TCS.NS',currency:'INR',fiftyTwoWeekHigh:125,fiftyTwoWeekLow:70},
       timestamp:[now-9*86400,now-2*86400,now-86400,now],
       indicators:{quote:[{close:[70,100,null,110],high:[75,103,null,112],low:[69,97,null,105]}]}
     }]}});
@@ -38,6 +39,11 @@ try {
   assert.equal(hist.series[1].pctChange,10);
   assert.equal(hist.series[1].open,null);
   assert.equal((await get('stocks/history?symbol=TCS&range=bad')).status,400);
+  const partial = await (await get('stocks/fundamentals?symbol=TCS')).json();
+  assert.equal(partial.partial,true);
+  assert.equal(partial.fundamentals.week52High,125);
+  assert.equal(partial.fundamentals.peRatio,null);
+  assert.equal((await get('stocks/fundamentals?symbol=INFY')).status,502);
   const stream = await (await get('stocks/quote-stream?symbols='+encodeURIComponent(tickers.join(',')))).text();
   const rows = stream.split('\n').filter(x=>x.startsWith('data: {')).map(x=>JSON.parse(x.slice(6))).filter(x=>x.symbol);
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
