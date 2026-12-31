@@ -800,7 +800,7 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
   const ticker = `${symbol}.NS`;
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=5d`;
   // v7 quote gives regularMarketOpen reliably (v8/chart meta sometimes omits it)
-  const v7Url = `https://query2.finance.yahoo.com/v7/finance/quote?symbols=${ticker}&fields=regularMarketOpen,regularMarketPrice,regularMarketPreviousClose`;
+  const v7Url = `https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(ticker)}&fields=regularMarketOpen,regularMarketPrice,regularMarketPreviousClose`;
   try {
     // PERF: the main chart fetch previously had NO timeout — the only one
     // of the (up to) 4 Yahoo calls in this handler without one. Since the
@@ -877,7 +877,8 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
     if (validIdx.length >= 2) {
       const lastIdx = validIdx[validIdx.length - 1];
       const lastBarDate = chartTimestamps[lastIdx] ? istDateKeyFromEpoch(chartTimestamps[lastIdx]) : null;
-      if (lastBarDate === todayStr) {
+      const tradeDay = meta.regularMarketTime ? istDateKeyFromEpoch(meta.regularMarketTime) : todayStr;
+      if (lastBarDate === tradeDay) {
         // Last bar is today's (live/in-progress) — the bar before it is the real previous close.
         prevClose = chartCloses[validIdx[validIdx.length - 2]];
       } else {
@@ -1235,7 +1236,7 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
     // symbol alone.
     try {
       const row = bySymbol.get(symbol);
-      if (!row || typeof row.regularMarketPrice !== 'number') {
+      if (!row || !Number.isFinite(row.regularMarketPrice) || !Number.isFinite(row.regularMarketPreviousClose) || row.regularMarketPreviousClose <= 0 || !Number.isFinite(row.regularMarketTime)) {
         results[symbol] = null; // signals "needs individual fallback" to the caller
         continue;
       }

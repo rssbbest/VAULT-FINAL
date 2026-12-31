@@ -2493,7 +2493,7 @@ export default function ScreenerSection({
           {quote && !quote.success && (
             <div className="bg-[var(--color-brick-soft)] border border-[var(--color-brick)]/30 text-[var(--color-brick)] rounded-xl p-3 text-[13px] font-semibold flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{quote.error} This usually means the live feed rate-limited the request — refresh in a moment.</span>
+              <span>{'error' in quote ? quote.error : 'Quote unavailable.'} Please retry in a moment.</span>
             </div>
           )}
 

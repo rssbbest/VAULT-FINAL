@@ -20,4 +20,5 @@ jobs:
           curl --retry-connrefused --retry 5 -fsS http://localhost:4141/api/health | grep '"ok":true'
           curl -fsS http://localhost:4141/ | grep -i '<html'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4141/api/missing)" = 404
+      - run: node api.test.mjs
       - run: npm run lint
