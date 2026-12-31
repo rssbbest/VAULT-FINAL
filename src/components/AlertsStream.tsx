@@ -22,7 +22,7 @@ async function fetchAnnouncements(symbol: string): Promise<{ symbol: string; ok:
     return { symbol, ok: cached.ok, announcements: cached.items };
   }
   try {
-    const res = await fetch(`/api/stocks/announcements?symbol=${symbol}`);
+    const res = await fetch(`/api/stocks/announcements?symbol=${encodeURIComponent(symbol)}`);
     const data = await res.json();
     const announcements = (data.announcements || []) as Announcement[];
     const ok = !!data.success;

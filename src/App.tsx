@@ -524,7 +524,7 @@ async function fetchFeedViaProxy(feedUrl: string, source: string): Promise<NewsI
   // Proxy 1: rss2json.com (JSON response, very clean)
   try {
     const r = await fetch(
-      `https://api.rss2json.com/v1/api.json?rss_url=${encoded}&count=25`,
+      `https://api.rss2json.com/v1/api.json?rss_url=${encoded}`,
       { signal: AbortSignal.timeout(8000) }
     );
     if (r.ok) {
@@ -584,6 +584,13 @@ async function fetchFeedViaProxy(feedUrl: string, source: string): Promise<NewsI
 }
 
 async function fetchAllNSENews(): Promise<NewsItem[]> {
+  try {
+    const response = await fetch('/api/news/top', { signal: AbortSignal.timeout(12500) });
+    if (response.ok) {
+      const { news } = await response.json();
+      if (Array.isArray(news) && news.length) return news;
+    }
+  } catch { /* browser fallback */ }
   const results = await Promise.allSettled(
     RSS_FEEDS.map(({ url, source }) => fetchFeedViaProxy(url, source))
   );
@@ -1391,7 +1398,8 @@ export default function App() {
         setWatchlist(Array.from(new Set(items)));
       },
       (error) => {
-        console.error('Watchlist sync error:', error);
+        setWatchlist([]);
+        setPushNotification('Watchlist sync failed. Check sign-in and Firestore permissions.');
       }
     );
     return () => unsubscribe();
@@ -1420,7 +1428,7 @@ export default function App() {
       setTimeout(() => setPushNotification(null), 3000);
     } catch (err) {
       console.error('Watchlist Toggle Error:', err);
-      handleFirestoreError(err, OperationType.WRITE, docPath);
+      setPushNotification('Watchlist change failed. Please retry.');
     }
   };
 

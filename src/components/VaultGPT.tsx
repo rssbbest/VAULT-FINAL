@@ -247,11 +247,11 @@ async function fetchLiveContext(userMessage: string, watchlist: string[]): Promi
         fetch('/api/market/fii-dii').then(r => r.json()),
         fetch('/api/market/sectors').then(r => r.json()),
         wantsMovers ? fetch('/api/market/movers').then(r => r.json()) : Promise.resolve(null),
-        primarySymbol ? fetch(`/api/stocks/quote?symbols=${primarySymbol}`).then(r => r.json()) : Promise.resolve(null),
-        primarySymbol ? fetch(`/api/stocks/history?symbol=${primarySymbol}&range=3mo`).then(r => r.json()) : Promise.resolve(null),
-        primarySymbol ? fetch(`/api/stocks/announcements?symbol=${primarySymbol}`).then(r => r.json()) : Promise.resolve(null),
+        primarySymbol ? fetch(`/api/stocks/quote?symbols=${encodeURIComponent(primarySymbol)}`).then(r => r.json()) : Promise.resolve(null),
+        primarySymbol ? fetch(`/api/stocks/history?symbol=${encodeURIComponent(primarySymbol)}&range=3mo`).then(r => r.json()) : Promise.resolve(null),
+        primarySymbol ? fetch(`/api/stocks/announcements?symbol=${encodeURIComponent(primarySymbol)}`).then(r => r.json()) : Promise.resolve(null),
         wantsWatchlist && watchlist.length > 0
-          ? fetch(`/api/stocks/quote?symbols=${watchlist.slice(0, 10).join(',')}`).then(r => r.json())
+          ? fetch(`/api/stocks/quote?symbols=${encodeURIComponent(watchlist.slice(0, 10).join(','))}`).then(r => r.json())
           : Promise.resolve(null),
       ]);
 

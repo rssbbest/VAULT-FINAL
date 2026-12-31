@@ -1,3 +1,4 @@
+import { startDate } from './src/utils/window';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
@@ -6,10 +7,17 @@ import nodemailer from 'nodemailer';
 
 dotenv.config();
 
-const FINNHUB_API_KEY = process.env.FINNHUB_API_KEY || 'd8u7f19r01qinhuga4gg';
+const FINNHUB_API_KEY = process.env.FINNHUB_API_KEY || '';
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
+app.get('/api/health', (_req, res) => { res.json({ ok: true }); });
+app.use('/api', (req, res, next) => {
+  if (Object.values(req.query).some(value => typeof value !== 'string')) {
+    res.status(400).json({error:'Expected scalar parameters'}); return;
+  }
+  next();
+});
 
 app.use(express.json());
 
@@ -1366,7 +1374,7 @@ async function fetchQuotesBatched(
   for (let ci = 0; ci < chunks.length; ci++) {
     if (ci > 0) await new Promise(r => setTimeout(r, INTER_CHUNK_DELAY_MS));
     const chunk = chunks[ci];
-    const batchResults = await fetchQuoteBatchYahoo(chunk);
+    const batchResults = await fetchQuoteBatchYahoo(chunk).catch(() => ({} as Record<string, any>));
     for (const symbol of chunk) {
       const quote = batchResults[symbol];
       if (quote) {
@@ -1393,7 +1401,7 @@ async function fetchQuotesBatched(
   // (see fetchQuoteForSymbolWithRetry above) instead of a single attempt.
   const stragglerFailures: string[] = [];
   await Promise.all(stragglers.map(async (symbol) => {
-    const quote = await fetchQuoteForSymbolWithRetry(symbol);
+    const quote = await fetchQuoteForSymbolWithRetry(symbol).catch(() => ({ symbol, success: false, error: 'Quote unavailable' }));
     if (!quote?.success) stragglerFailures.push(symbol);
     onSymbolReady(symbol, quote);
   }));
@@ -1725,81 +1733,14 @@ app.get('/api/stocks/history', async (req, res) => {
   // with a different cutoff). Yahoo's intraday range max is 60 days at 5m
   // granularity but we only ever need the latest session here.
   // ---------------------------------------------------------------------------
-  function buildYahooUrl(ticker: string, key: string): { url: string; interval: string } {
-    const now = Math.floor(Date.now() / 1000);
-    const DAY = 86400;
-
-    const nativeMap: Record<string, { range: string; interval: string }> = {
-      '1d':  { range: '1d',   interval: '5m' },   // real intraday candles for the 1D price chart range
-      '1wk': { range: '1mo',  interval: '1d' },
-      '1mo': { range: '1mo',  interval: '1d' },
-      '3mo': { range: '3mo',  interval: '1d' },
-      '6mo': { range: '6mo',  interval: '1d' },
-      '1y':  { range: '1y',   interval: '1d' },
-      '2y':  { range: '2y',   interval: '1d' },
-      '3y':  { range: '3y',   interval: '1wk' },
-      '5y':  { range: '5y',   interval: '1wk' },
-      'max': { range: 'max',  interval: '1mo' },
-      // CORRECTED: 'ytd' used to be passed straight through as Yahoo's own
-      // `range=ytd` keyword, trusting Yahoo's server-side "since Jan 1" math
-      // completely. For IDEAFORGE (and likely other tickers) Yahoo's `ytd`
-      // keyword was silently returning the exact same window as `range=1y`
-      // — confirmed by the app showing an identical growth % for the YTD and
-      // 1Y pills (both 45.36%), which is otherwise essentially impossible:
-      // real YTD (Jan 1 IST to now) tracks close to the 6M figure, not 1Y.
-      // Fix: don't trust the keyword at all — build YTD the same explicit
-      // period1/period2 way the custom windows below already do, so it can
-      // never silently collapse into a different range again.
-      // (handled in the customMap branch below, not here)
-    };
-
-    if (nativeMap[key]) {
-      const { range, interval } = nativeMap[key];
-      return {
-        url: `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=${interval}&range=${range}&events=split`,
-        interval,
-      };
-    }
-
-    if (key === 'ytd') {
-      // Jan 1, 00:00 IST of the current year, expressed as a Unix timestamp —
-      // computed from "now shifted into IST" so this is correct regardless of
-      // the server's own timezone.
-      const nowIST = new Date(Date.now() + IST_OFFSET_MS);
-      const jan1IST = Date.UTC(nowIST.getUTCFullYear(), 0, 1, 0, 0, 0) - IST_OFFSET_MS;
-      const period1 = Math.floor(jan1IST / 1000);
-      return {
-        url: `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&period1=${period1}&period2=${now}&events=split`,
-        interval: '1d',
-      };
-    }
-
-    // Custom windows via period1/period2 Unix timestamps
-    const customMap: Record<string, { daysBack: number; interval: string }> = {
-      '15d':  { daysBack: 15,       interval: '1d' },
-      '2mo':  { daysBack: 61,       interval: '1d' },
-      '4mo':  { daysBack: 122,      interval: '1d' },
-      '5mo':  { daysBack: 152,      interval: '1d' },
-      '7mo':  { daysBack: 213,      interval: '1d' },
-      '8mo':  { daysBack: 244,      interval: '1d' },
-      '9mo':  { daysBack: 274,      interval: '1d' },
-      '10mo': { daysBack: 305,      interval: '1d' },
-      '11mo': { daysBack: 335,      interval: '1d' },
-      '4y':   { daysBack: 365 * 4,  interval: '1wk' },
-    };
-
-    const cfg = customMap[key] ?? { daysBack: 30, interval: '1d' };
-    const period1 = now - cfg.daysBack * DAY;
-    return {
-      url: `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=${cfg.interval}&period1=${period1}&period2=${now}&events=split`,
-      interval: cfg.interval,
-    };
+  try { startDate(rangeKey); } catch { return res.status(400).json({error:'Invalid range'}); }
+  function buildYahooUrl(ticker: string, key: string) {
+    const base = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(ticker);
+    const interval = key === '1d' ? '5m' : key === 'max' ? '1mo' : /^[345]y$/.test(key) ? '1wk' : '1d';
+    const period = key === '1d' || key === 'max' ? 'range=' + key :
+      'period1=' + Date.parse(startDate(key) + 'T00:00:00+05:30') / 1000 + '&period2=' + Math.floor(Date.now()/1000);
+    return { url: base + '?' + period + '&interval=' + interval + '&events=split', interval };
   }
-
-  // The chart screen fires 3 of these in parallel on every symbol click
-  // (1wk/1mo/3mo), plus more whenever the user changes the visible range.
-  // Daily closes don't change intraday, so a short cache removes nearly all
-  // of that repeat-fetch cost without ever showing stale end-of-day data.
   const historyCacheKey = `history-${symbol}-${rangeKey}`;
   const HISTORY_TTL = 5 * 60 * 1000;
   const cachedHistory = cacheGet<any>(historyCacheKey, HISTORY_TTL);
@@ -1890,7 +1831,7 @@ app.get('/api/stocks/history', async (req, res) => {
       const sessionPoints = points.filter(p => istDateKeyFromEpoch(p.t) === lastDate);
       const basePoints = sessionPoints.length > 0 ? sessionPoints : points;
 
-      const openPrice = basePoints[0].close;
+      const openPrice = basePoints[0].open ?? basePoints[0].close;
       const finalSeries = basePoints.map(p => {
         const pctChange = openPrice ? Number((((p.close - openPrice) / openPrice) * 100).toFixed(2)) : 0;
         return {
@@ -1951,166 +1892,11 @@ app.get('/api/stocks/history', async (req, res) => {
     // balloon it into something close to a full year again. Exactly the
     // same class of bug already avoided here for the other custom windows
     // (15d, 2mo, 9mo, ...).
-    const NATIVE_RANGE_KEYS = new Set(['1wk', '1mo', '3mo', '6mo', '1y', '2y']);
-    if (interval === '1d' && NATIVE_RANGE_KEYS.has(rangeKey)) {
-      const altDaysBack = rangeKey === '1wk' ? 15
-        : rangeKey === '1mo' ? 40
-        : rangeKey === '3mo' ? 100
-        : rangeKey === '6mo' ? 190
-        : 370; // 1y / 2y
-      try {
-        const period2 = Math.floor(Date.now() / 1000);
-        const period1 = period2 - altDaysBack * 86400;
-        const altUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&period1=${period1}&period2=${period2}&events=split`;
-        const altResponse = await scheduleExternalApiCall(() => fetch(altUrl, { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(8000) }));
-        if (altResponse.ok) {
-          const altData: any = await altResponse.json();
-          const altResult = altData.chart?.result?.[0];
-          const altTimestamps: number[] = altResult?.timestamp || [];
-          const altQuote0 = altResult?.indicators?.quote?.[0] || {};
-          let altOpens: number[] = altQuote0.open || [];
-          let altHighs: number[] = altQuote0.high || [];
-          let altLows: number[] = altQuote0.low || [];
-          let altCloses: number[] = altQuote0.close || [];
-          const altVolumes: number[] = altQuote0.volume || [];
-
-          // Same split-only adjustment as the primary series above — this
-          // is a separate, independent Yahoo fetch and needs its own
-          // adjustment pass; it does not inherit the primary series' fix.
-          if (altResult?.events?.splits) {
-            const altPointsForAdj = altTimestamps.map((t, i) => ({
-              t, close: altCloses[i], open: altOpens[i] ?? null, high: altHighs[i] ?? null, low: altLows[i] ?? null,
-            }));
-            applySplitAdjustment(altPointsForAdj, altResult.events.splits);
-            altCloses = altPointsForAdj.map(p => p.close);
-            altOpens = altPointsForAdj.map(p => p.open as number);
-            altHighs = altPointsForAdj.map(p => p.high as number);
-            altLows = altPointsForAdj.map(p => p.low as number);
-          }
-
-          altTimestamps.forEach((t, i) => {
-            const close = altCloses[i];
-            if (typeof close !== 'number') return;
-            const dateKey = istDateKeyFromEpoch(t);
-            const existing = byDate.get(dateKey);
-            if (existing) {
-              if (existing.volume == null && typeof altVolumes[i] === 'number') {
-                existing.volume = altVolumes[i];
-              }
-              return; // never override an existing close/OHLC
-            }
-            byDate.set(dateKey, {
-              t,
-              open: altOpens[i] ?? null,
-              high: altHighs[i] ?? null,
-              low: altLows[i] ?? null,
-              close,
-              volume: altVolumes[i] ?? null,
-            });
-          });
-        }
-      } catch {
-        // Best-effort only — the primary Yahoo fetch above already
-        // succeeded, so a failure here just skips this extra gap-fill pass.
-      }
-    }
-
-    // Gap-fill pass #2: NSE's own historical daily closes, for any date
-    // that's a genuine hole on Yahoo's side entirely (neither the primary
-    // nor the alt-Yahoo pass above had it). Best-effort — if NSE's endpoint
-    // is down/rate-limited this just skips silently; it never blocks the
-    // Yahoo-derived data that already works.
-    const nseDailyByDate = await fetchNseDailyByDate(symbol);
-    for (const [dateKey, row] of nseDailyByDate) {
-      const rowClose = row.close;
-      const existing = byDate.get(dateKey);
-      if (existing) {
-        // Same field-level patch as the alt-Yahoo pass above: don't skip a
-        // day just because it already has a close — if Yahoo's bar for this
-        // date came through with a null volume, NSE's own daily-close feed
-        // (which always carries traded quantity) can fill just that field.
-        if (existing.volume == null && row.volume != null) {
-          existing.volume = row.volume;
-        }
-        continue; // never override an existing close/OHLC/adjclose
-      }
-      if (rowClose != null) {
-        // Synthesize a minimal point from NSE's own data — epoch derived
-        // from the IST date key at market-open time so it sorts correctly
-        // alongside the Yahoo-derived points. Real open/high/low aren't
-        // available from this NSE endpoint, so a backfilled day's OHLC is
-        // approximated from its close (same graceful fallback used
-        // elsewhere when a bar lacks real OHLC).
-        const t = Math.floor(new Date(`${dateKey}T09:15:00+05:30`).getTime() / 1000);
-        byDate.set(dateKey, { t, open: rowClose, high: rowClose, low: rowClose, close: rowClose, volume: row.volume ?? 0 });
-      }
-    }
-
-    let dedupedPoints = Array.from(byDate.values()).sort((a, b) => a.t - b.t);
-
-    // ---------------------------------------------------------------------
-    // Hard window bound — the gap-fill passes above (alt-Yahoo period1/
-    // period2 request, NSE daily backfill) each use their OWN, deliberately
-    // wider day-count than the range actually asks for, so they can find
-    // dates the primary fetch is missing. But their merge logic only skips
-    // a date if it's ALREADY in byDate — for any date outside the primary
-    // fetch's true window (e.g. day 31-40 back for a '1mo' request, whose
-    // real window is ~30 days), that date was NEVER in byDate to begin
-    // with, so it silently gets added anyway. That extends the "1M" (or
-    // 3M/6M/1Y/2Y) series further back than its own label promises, and —
-    // critically — can change which bar is the effective "first" point the
-    // frontend uses for the range's growth % badge. A stray older/lower
-    // price sneaking in this way can flip a real decline into a fake gain
-    // (confirmed on IDEAFORGE: true 1M was a decline, badge showed +6.73%
-    // because ~35-40-day-old data leaked into the "1M" series).
-    // Fix: after every gap-fill pass has run, clip the series back down to
-    // exactly the calendar window the requested rangeKey promises. This is
-    // a hard guarantee independent of any upstream fetch behavior.
-    // ---------------------------------------------------------------------
-// ---------------------------------------------------------------------
-    // Anchor to the trading day CLOSEST to the target date, not simply
-    // "first day on/after a cutoff". Those are NOT the same thing whenever
-    // there's a gap near the boundary (weekend, holiday, or a missing data
-    // day) — a plain ">= cutoff" filter can land on a baseline several
-    // trading days LATER than the true target, which — if the stock kept
-    // moving in that gap — silently shrinks the measured window and
-    // understates the real change. This is exactly what happened on
-    // IDEAFORGE's "1M": the filter's baseline was a few days closer to
-    // today than the true one-month-ago point, so it captured only part of
-    // the actual decline (-8.4% shown vs -10.89% actual). Picking the
-    // nearest available trading day to the target — whether that's
-    // slightly before OR after it — matches how a real brokerage computes
-    // a period return (nearest close to "N days ago"), and is immune to
-    // this class of gap.
-    // ---------------------------------------------------------------------
-// Every range key gets an exact target day-count now — not just the
-    // 6 "native" Yahoo ranges. 3Y/5Y use WEEKLY bars (interval=1wk), whose
-    // timestamps land on whatever weekday Yahoo's series happens to use,
-    // rarely exactly "N days ago" — that misalignment (up to ~6-7 days) is
-    // almost certainly the "slight" 3Y error you're seeing. Custom windows
-    // (15d, 2mo, 4-11mo, 4y) were never covered by the previous anchor fix
-    // at all — they inherited whatever period1/period2 fetch returned with
-    // zero correction, so they were just as exposed to the same class of
-    // bug as 1M was, just unverified until now since there's no independent
-    // source to check them against.
-    const RANGE_TARGET_DAYS: Record<string, number> = {
-      '1wk': 7, '15d': 15, '1mo': 30, '2mo': 61, '3mo': 91,
-      '4mo': 122, '5mo': 152, '6mo': 182, '7mo': 213, '8mo': 244,
-      '9mo': 274, '10mo': 305, '11mo': 335, '1y': 365, '2y': 730,
-      '3y': 365 * 3, '4y': 365 * 4, '5y': 365 * 5,
-    };
-    const targetDays = RANGE_TARGET_DAYS[rangeKey];
-    if (targetDays != null && dedupedPoints.length > 0) {
-      const targetMs = Date.now() - targetDays * 86400 * 1000;
-      let anchorIdx = 0;
-      let bestDiff = Infinity;
-      for (let i = 0; i < dedupedPoints.length; i++) {
-        const diff = Math.abs(dedupedPoints[i].t * 1000 - targetMs);
-        if (diff < bestDiff) { bestDiff = diff; anchorIdx = i; }
-      }
-      dedupedPoints = dedupedPoints.slice(anchorIdx);
-    }
-
+    const cutoff = startDate(rangeKey);
+    const dedupedPoints = Array.from(byDate.entries())
+      .filter(([date]) => date >= cutoff)
+      .map(([, point]) => point).sort((a,b) => a.t - b.t);
+    if (!dedupedPoints.length) throw new Error('No bars in requested period');
     const series = dedupedPoints.map((p, i) => {
       // Zerodha's price chart (and NSE/BSE data feeds generally) plots the
       // raw traded close with NO dividend adjustment. Yahoo's `adjclose` is
@@ -2133,9 +1919,9 @@ app.get('/api/stocks/history', async (req, res) => {
         price: Number(price.toFixed(2)),
         pctChange,
         volume: p.volume ?? null,
-        open: p.open != null ? Number(p.open.toFixed(2)) : Number(p.close.toFixed(2)),
-        high: p.high != null ? Number(p.high.toFixed(2)) : Number(p.close.toFixed(2)),
-        low: p.low != null ? Number(p.low.toFixed(2)) : Number(p.close.toFixed(2)),
+        open: p.open != null ? Number(p.open.toFixed(2)) : null,
+        high: p.high != null ? Number(p.high.toFixed(2)) : null,
+        low: p.low != null ? Number(p.low.toFixed(2)) : null,
       };
     });
 
@@ -3280,7 +3066,7 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
     const m = data.metric || {};
     return {
       peRatio:       m['peBasicExclExtraTTM'] ?? m['peTTM'] ?? null,
-      forwardPE:     m['peNormalizedAnnual'] ?? null,
+      forwardPE:     null,
       eps:           m['epsBasicExclExtraItemsTTM'] ?? m['epsTTM'] ?? null,
       marketCap:     m['marketCapitalization'] != null ? m['marketCapitalization'] * 1e6 : null,
       bookValue:     m['bookValuePerShareQuarterly'] ?? null,
@@ -3291,8 +3077,8 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
       avgVolume:     m['10DayAverageTradingVolume'] != null ? m['10DayAverageTradingVolume'] * 1e6 : null,
       debtToEquity:  m['totalDebt/totalEquityAnnual'] ?? null,
       roe:           m['roeRfy'] ?? m['roeTTM'] ?? null,
-      roce:          m['roaRfy'] ?? null,
-      revenueGrowth: m['revenueGrowth3Y'] ?? null,
+      roce: null,
+      revenueGrowth: null,
       grossMargins:  m['grossMarginTTM'] ?? null,
       currentRatio:  m['currentRatioAnnual'] ?? null,
     };
@@ -3300,7 +3086,7 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
 
   try {
     let fundamentals: any = null;
-    for (const trySymbol of [`${symbol}.NS`, symbol]) {
+    for (const trySymbol of [`${symbol}.NS`]) {
       try {
         const f = await tryFinnhubFundamentals(trySymbol);
         const hasAnyValue = Object.values(f).some(v => v !== null);
@@ -3377,9 +3163,9 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
       week52High:    sd.fiftyTwoWeekHigh?.raw ?? null,
       week52Low:     sd.fiftyTwoWeekLow?.raw ?? null,
       avgVolume:     sd.averageVolume?.raw ?? null,
-      debtToEquity:  fd.debtToEquity?.raw ?? null,
+      debtToEquity:  fd.debtToEquity?.raw != null ? fd.debtToEquity.raw / 100 : null,
       roe:           fd.returnOnEquity?.raw != null ? fd.returnOnEquity.raw * 100 : null,
-      roce:          fd.returnOnAssets?.raw != null ? fd.returnOnAssets.raw * 100 : null,
+      roce: null,
       revenueGrowth: fd.revenueGrowth?.raw != null ? fd.revenueGrowth.raw * 100 : null,
       grossMargins:  fd.grossMargins?.raw != null ? fd.grossMargins.raw * 100 : null,
       currentRatio:  fd.currentRatio?.raw ?? null,
@@ -3538,6 +3324,7 @@ app.get('/api/stocks/profile', async (req, res) => {
 // 9. Enhanced news with images — ET Markets + Yahoo Finance
 // ---------------------------------------------------------------------------
 interface NewsArticle {
+  publishedAt?: number;
   title: string;
   url: string;
   source: string;
@@ -3625,9 +3412,9 @@ async function fetchRSSWithImages(feedUrl: string, sourceName: string): Promise<
       },
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
     if (!res.ok) throw new Error(`RSS ${res.status}`);
     const xml = await res.text();
+    clearTimeout(timeoutId);
     if (!xml || xml.length < 100) throw new Error('Empty RSS response');
 
     const items: NewsArticle[] = [];
@@ -3680,7 +3467,7 @@ async function fetchRSSWithImages(feedUrl: string, sourceName: string): Promise<
         // malformed date) should read as "Recently" rather than a blank
         // badge with no time information at all.
         const timeLabel = !validDate ? 'Recently' : diff < 0 ? 'Just now' : diff < 60000 ? 'Just now' : diff < 3600000 ? `${mins}m ago` : diff < 86400000 ? `${hours}h ago` : date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
-        items.push({ title, url: link, source: sourceName, time: timeLabel, imageUrl, summary });
+        items.push({ publishedAt: pubDate && validDate ? date.getTime() : undefined, title, url: link, source: sourceName, time: timeLabel, imageUrl, summary });
       }
     }
     return items;
@@ -3758,8 +3545,51 @@ function isNseRelevant(article: NewsArticle): boolean {
 
 // /api/news/top — news is now fetched client-side via rss2json.com to avoid
 // server IP blocks from Indian news sites. This stub exists for backwards compat.
-app.get('/api/news/top', (_req, res) => {
-  res.json({ news: [], source: 'client-side', count: 0 });
+const RSS_FEEDS: Array<{ url: string; source: string }> = [
+  // ET Markets — dedicated equity/market section feeds
+  { url: 'https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms', source: 'ET Markets' },
+  { url: 'https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms',     source: 'ET Markets' },
+  { url: 'https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/2146843.cms', source: 'ET Markets' },
+  // NDTV Profit
+  { url: 'https://feeds.feedburner.com/ndtvprofit-latest',         source: 'NDTV Profit' },
+  { url: 'https://www.ndtvprofit.com/feed',                        source: 'NDTV Profit' },
+  // Business Standard — stocks & markets feeds only (finance-103 is press releases)
+  { url: 'https://www.business-standard.com/rss/markets-106.rss',  source: 'Business Standard' },
+  { url: 'https://www.business-standard.com/rss/stocks-10901.rss', source: 'Business Standard' },
+  // Livemint — try both with and without .xml suffix since the proxy sometimes needs it
+  { url: 'https://www.livemint.com/rss/markets',                   source: 'Livemint' },
+  { url: 'https://www.livemint.com/rss/markets.xml',               source: 'Livemint' },
+  { url: 'https://www.livemint.com/rss/companies',                 source: 'Livemint' },
+  { url: 'https://www.livemint.com/rss/companies.xml',             source: 'Livemint' },
+  // CNBC TV18
+  { url: 'https://www.cnbctv18.com/commonfeeds/v1/cne/rss/market.xml',           source: 'CNBC TV18' },
+  { url: 'https://www.cnbctv18.com/commonfeeds/v1/eng/rss/market.xml',           source: 'CNBC TV18' },
+  { url: 'https://www.cnbctv18.com/commonfeeds/v1/eng/rss/personal-finance.xml', source: 'CNBC TV18' },
+  // Zee Business
+  { url: 'https://zeenews.india.com/rss/business-stocks.xml', source: 'Zee Business' },
+  { url: 'https://www.zeebiz.com/rss/india',                  source: 'Zee Business' },
+];
+let pendingTop: Promise<NewsArticle[]> | undefined;
+app.get('/api/news/top', async (_req, res) => {
+  try {
+    let news = cacheGet<NewsArticle[]>('news-top', 180000);
+    if (!news) {
+      pendingTop ??= Promise.all(RSS_FEEDS.map(f => fetchRSSWithImages(f.url, f.source)))
+        .then(groups => {
+          const now = Date.now();
+          const unique = new Map<string, NewsArticle>();
+          for (const item of groups.flat()) {
+            if (!item.publishedAt || item.publishedAt > now || now - item.publishedAt > 7*86400000 ||
+                !/^https?:\/\//i.test(item.url) || !isFinanceArticle(item)) continue;
+            unique.set(item.url, item);
+          }
+          return [...unique.values()].sort((a,b) => b.publishedAt! - a.publishedAt!).slice(0,60);
+        }).finally(() => { pendingTop = undefined; });
+      news = await pendingTop;
+      if (news.length) cacheSet('news-top', news);
+    }
+    res.status(news.length ? 200 : 503).json({news, count: news.length, source:'rss'});
+  } catch { res.status(503).json({news:[], error:'News unavailable'}); }
 });
 
 // Cache-bust kept for backwards compat
@@ -3923,7 +3753,7 @@ app.get('/api/news/stock', async (req, res) => {
     // Finnhub's free tier rarely covers NSE-listed names at all, but the
     // .NS-suffixed symbol occasionally has SOMETHING where the bare symbol
     // has nothing (and vice versa) — try both rather than just one.
-    for (const trySymbol of [`${symbol}.NS`, symbol]) {
+    for (const trySymbol of [`${symbol}.NS`]) {
       try {
         const url = `https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(trySymbol)}&from=${fromDate}&to=${toDate}&token=${FINNHUB_API_KEY}`;
         const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -6331,7 +6161,8 @@ async function startServer() {
   getNseCookies().catch(() => {/* non-fatal — endpoints warm their own on demand */});
   getYahooCrumb().catch(() => {/* non-fatal — endpoints warm their own on demand */});
 
-  if (process.env.NODE_ENV !== 'production') {
+  app.use('/api', (_req, res) => { res.status(404).json({ error: 'Unknown endpoint' }); });
+  if (process.env.NODE_ENV !== 'production' && !process.argv[1]?.endsWith('server.cjs')) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
