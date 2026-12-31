@@ -963,7 +963,7 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
 
     let cancelled = false;
     const syms = watchlist.map(s =>
-      s.replace(/\.(NS|BO|BSE|NSE)$/i, '').replace(/[-].*$/, '').toUpperCase()
+      s.replace(/\.(NS|BO|BSE|NSE)$/i, '').toUpperCase()
     );
 
     // Single request to OUR OWN backend instead of fanning out ~70+ requests
@@ -973,36 +973,34 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
     // server already has this exact data via /api/news/watchlist, fetched
     // server-to-server (no CORS issue at all), with the same per-symbol
     // relevance filtering and already cached for 5 minutes.
-    setTotal(1);
-
-    const namesParam = syms.map(sym => (getSearchTerms(sym)[1] || sym)).join(',');
-
-    fetch(`/api/news/watchlist?symbols=${encodeURIComponent(syms.join(','))}&names=${encodeURIComponent(namesParam)}`)
-      .then(r => r.json())
-      .then((data: { articles?: Array<{ title: string; url: string; source: string; time: string; imageUrl: string | null; summary: string | null; symbol: string }> }) => {
+    const controller = new AbortController();
+    const batches = Array.from({length: Math.ceil(syms.length/10)}, (_,i)=>syms.slice(i*10,i*10+10));
+    setTotal(batches.length);
+    void (async () => {
+      const seen = new Set<string>();
+      const articles: WatchlistNewsItem[] = [];
+      for (const batch of batches) {
         if (cancelled) return;
-        const incoming: WatchlistNewsItem[] = (data.articles || []).map(a => ({
-          title: a.title,
-          url: a.url,
-          source: a.source,
-          time: a.time,
-          publishedAt: null, // server doesn't return epoch ms; already sorted by recency
-          imageUrl: a.imageUrl,
-          summary: a.summary,
-          symbol: a.symbol,
-        }));
-        setArticles(incoming);
-        setFinished(1);
-        setDone(true);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setFinished(1);
-          setDone(true);
-        }
-      });
-
-    return () => { cancelled = true; };
+        const params = new URLSearchParams({symbols:batch.join(','), names:batch.map(sym =>
+          (getSearchTerms(sym)[1] || sym).replaceAll(',', ' ')).join(',')});
+        try {
+          const r = await fetch('/api/news/watchlist?' + params, {signal:controller.signal});
+          if (r.ok) {
+            const data = await r.json();
+            if (cancelled) return;
+            for (const item of data.articles || []) {
+              if (!/^https?:\/\//i.test(item.url) || seen.has(item.url)) continue;
+              seen.add(item.url);
+              articles.push({...item,publishedAt:item.publishedAt ?? null});
+            }
+            setArticles([...articles]);
+          }
+        } catch { /* continue through independent batches */ }
+        if (!cancelled) setFinished(n=>n+1);
+      }
+      if (!cancelled) setDone(true);
+    })();
+    return () => { cancelled = true; controller.abort(); };
   }, [watchlist.join(','), retryKey]);
 
   if (watchlist.length === 0) return null;

@@ -474,98 +474,16 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
   const [showVolume, setShowVolume] = useState(true);
   const [hovered, setHovered] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-
-  // Uses REAL open/high/low/close from the exchange feed (server now returns
-  // these for every range) instead of approximating O/H/L from day-over-day
-  // close movement. Falls back to a close-only approximation only for the
-  // rare bar where the upstream feed is missing an O/H/L field, so the chart
-  // never renders a flat/zero-range candle.
-  //
-  // CORRECTED: the daily-interval feed (used for 1wk/1mo/3mo/etc.) frequently
-  // omits open/high/low specifically for TODAY's still-forming bar — Yahoo
-  // only backfills a daily bar's OHLC once the session closes. That's exactly
-  // the case a trader looks at most often, and it was falling through to the
-  // close-to-close synthetic approximation, giving an "Open" that didn't
-  // match the real Day Open shown in the stat tiles / intraday price chart.
-  // Fix: before resorting to the synthetic approximation, check if we already
-  // have the real intraday '1d' series for the same calendar date — if so,
-  // derive today's Open/High/Low directly from those real exchange ticks
-  // (first tick = open, min/max of ticks = low/high) instead of guessing.
   const displayBars: OHLCBar[] = useMemo(() => {
     const series = seriesMap[range] || [];
-    if (series.length < 2) return [];
-    const intradaySeries = seriesMap['1d'] || [];
-    const todayDateKey = intradaySeries.length > 0 ? (intradaySeries[0] as any).date?.slice(0, 10) : null;
-    const intradayOhlc = (() => {
-      if (!todayDateKey || intradaySeries.length === 0) return null;
-      const prices = intradaySeries.map((p: any) => p.price).filter((v: number) => typeof v === 'number');
-      if (prices.length === 0) return null;
-      return {
-        open: (intradaySeries[0] as any).open ?? prices[0],
-        high: Math.max(...intradaySeries.map((p: any) => p.high ?? p.price)),
-        low: Math.min(...intradaySeries.map((p: any) => p.low ?? p.price)),
-      };
-    })();
-
-    return series.map((pt: any, i) => {
-      const prev = series[i - 1]?.price ?? pt.price;
-      const hasRealOhlc = pt.open != null && pt.high != null && pt.low != null;
-      if (hasRealOhlc) {
-        return {
-          date: pt.date?.slice(0, 10) || '',
-          open: pt.open,
-          high: pt.high,
-          low: pt.low,
-          close: pt.price,
-          volume: pt.volume ?? 0,
-        };
-      }
-      // Missing OHLC on this bar — if it's today's bar and we have the real
-      // intraday series for today, use that instead of the synthetic guess.
-      const barDateKey = pt.date?.slice(0, 10) || '';
-      if (intradayOhlc && barDateKey === todayDateKey) {
-        return {
-          date: barDateKey,
-          open: intradayOhlc.open,
-          high: intradayOhlc.high,
-          low: intradayOhlc.low,
-          close: pt.price,
-          volume: pt.volume ?? 0,
-        };
-      }
-      // Fallback approximation (only hit if the upstream feed omitted OHLC
-      // for this particular bar) — kept narrow and clearly bounded by the
-      // actual close-to-close move rather than an arbitrary multiplier.
-      const isUp = pt.price >= prev;
-      const dayMove = Math.abs(pt.price - prev);
-      const halfSpread = dayMove * 0.4;
-      const wickExtra = dayMove * 0.15;
-      return {
-        date: barDateKey,
-        open: isUp ? pt.price - halfSpread : pt.price + halfSpread,
-        high: Math.max(pt.price, prev) + wickExtra,
-        low: Math.min(pt.price, prev) - wickExtra,
-        close: pt.price,
-        volume: pt.volume ?? 0,
-      };
+    return series.flatMap(pt => {
+      if (pt.open == null || pt.high == null || pt.low == null ||
+          pt.high < Math.max(pt.open,pt.price) || pt.low > Math.min(pt.open,pt.price)) return [];
+      return [{ date: pt.date.slice(0,10), open: pt.open, high: pt.high, low: pt.low,
+        close: pt.price, volume: pt.volume ?? 0 }];
     });
   }, [seriesMap, range]);
-
-  // True if every bar currently on screen came from real exchange OHLC
-  // (including today's bar backfilled from the real intraday series above) —
-  // drives the disclaimer footnote.
-  const usingRealOhlc = useMemo(() => {
-    const series = seriesMap[range] || [];
-    if (series.length === 0) return false;
-    const intradaySeries = seriesMap['1d'] || [];
-    const todayDateKey = intradaySeries.length > 0 ? (intradaySeries[0] as any).date?.slice(0, 10) : null;
-    return series.every((pt: any) => {
-      if (pt.open != null && pt.high != null && pt.low != null) return true;
-      const barDateKey = pt.date?.slice(0, 10) || '';
-      return !!todayDateKey && barDateKey === todayDateKey && intradaySeries.length > 0;
-    });
-  }, [seriesMap, range]);
-
+  const usingRealOhlc = displayBars.length === seriesMap[range]?.length;
   const overlayValues: { ma: number | null; bbUpper: number | null; bbLower: number | null }[] = useMemo(() => {
     return displayBars.map((_, i) => {
       if (maType === 'EMA20' && i >= 19) {
@@ -613,10 +531,8 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
     );
   }
 
-  const step = Math.max(1, Math.floor(displayBars.length / 90));
-  const bars = displayBars.filter((_, i) => i % step === 0 || i === displayBars.length - 1);
-  const overlays = overlayValues.filter((_, i) => i % step === 0 || i === displayBars.length - 1);
-
+  const bars = displayBars;
+  const overlays = overlayValues;
   const W = 800;
   const PRICE_H = showVolume ? 230 : 280;
   const VOL_H = showVolume ? 60 : 0;
@@ -868,7 +784,7 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
         {maType !== 'none' && ` · Amber = ${maType}${maType === 'BB20' ? ' (±2σ Bollinger Bands)' : ''}`}
         {showVolume && ' · Volume bars at bottom'}
         {patternBars.length > 0 && ' · Patterns labelled on recent candles'}
-        {usingRealOhlc ? ' · Real exchange OHLC' : ' · OHLC approximated from daily close data (real OHLC unavailable for this range)'}
+        {usingRealOhlc ? ' · Real exchange OHLC' : ' · Incomplete candles omitted'}
       </p>
     </div>
   );

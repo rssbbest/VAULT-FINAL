@@ -696,7 +696,7 @@ app.get('/api/stocks/search', async (req, res) => {
       if (!response.ok) return null;
       const data: any = await response.json();
       const indianQuotes = (data.quotes || [])
-        .filter((q: any) => q.symbol && (q.symbol.endsWith('.NS') || q.symbol.endsWith('.BO')))
+        .filter((q: any) => q.symbol && q.symbol.endsWith('.NS'))
         .map((q: any) => {
           const baseSymbol = q.symbol.replace(/\.(NS|BO)$/, '');
           return {
@@ -1507,7 +1507,7 @@ app.get('/api/stocks/quote-stream', async (req, res) => {
   (res as any).flushHeaders?.();
 
   let closed = false;
-  req.on('close', () => { closed = true; });
+  res.on('close', () => { closed = true; });
 
   const send = (symbol: string, quote: any) => {
     if (closed) return;
@@ -1971,7 +1971,7 @@ app.get('/api/stocks/insiders', async (req, res) => {
         date: r.intimDt || r.date || '—',
       }));
       const result = { symbol, trades, success: true, source: 'nse' };
-      cacheSet(cacheKey, result, TTL);
+      cacheSet(cacheKey, result);
       return res.json(result);
     }
   } catch (e: any) {
@@ -1995,7 +1995,7 @@ app.get('/api/stocks/insiders', async (req, res) => {
       }));
     if (matched.length > 0) {
       const result = { symbol, trades: matched, success: true, source: 'trendlyne' };
-      cacheSet(cacheKey, result, TTL);
+      cacheSet(cacheKey, result);
       return res.json(result);
     }
   } catch (e: any) {
@@ -2397,7 +2397,7 @@ app.get('/api/stocks/results', async (req, res) => {
       success: true,
       source: latestFinancials ? 'nse-xbrl' : 'nse-json',
     };
-    cacheSet(cacheKey, result, TTL);
+    cacheSet(cacheKey, result);
     return res.json(result);
   } catch (err: any) {
     console.error(`[results] ${symbol}: failed: ${err.message}`);
@@ -2931,7 +2931,7 @@ app.get('/api/stocks/shareholding', async (req, res) => {
         success: true,
         source: 'nse',
       };
-      cacheSet(cacheKey, result, TTL);
+      cacheSet(cacheKey, result);
       return res.json(result);
     }
   } catch (err: any) {
@@ -2950,7 +2950,7 @@ app.get('/api/stocks/shareholding', async (req, res) => {
         success: true,
         source: 'trendlyne',
       };
-      cacheSet(cacheKey, result, TTL);
+      cacheSet(cacheKey, result);
       return res.json(result);
     }
   } catch (err: any) {
@@ -3399,7 +3399,22 @@ async function fetchYahooNews(query: string): Promise<NewsArticle[]> {
   }
 }
 
-async function fetchRSSWithImages(feedUrl: string, sourceName: string): Promise<NewsArticle[]> {
+const activeFeeds = new Map<string, Promise<NewsArticle[]>>();
+function fetchRSSWithImages(feedUrl: string, sourceName: string): Promise<NewsArticle[]> {
+  const key = 'rss:' + feedUrl + ':' + sourceName;
+  const cached = cacheGet<NewsArticle[]>(key, 120000);
+  if (cached) return Promise.resolve(cached);
+  const active = activeFeeds.get(key);
+  if (active) return active;
+  const task = loadFeed(feedUrl, sourceName).then(items => {
+    const safe = items.filter(a => /^https?:\/\//i.test(a.url));
+    if (safe.length) cacheSet(key, safe);
+    return safe;
+  }).finally(() => activeFeeds.delete(key));
+  activeFeeds.set(key, task);
+  return task;
+}
+async function loadFeed(feedUrl: string, sourceName: string): Promise<NewsArticle[]> {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
@@ -3611,7 +3626,7 @@ app.get('/api/news/watchlist', async (req, res) => {
   const names = namesParam.split(',').map(s => s.trim());
 
   const WATCHLIST_NEWS_TTL = 5 * 60 * 1000;
-  const cacheKey = `news-watchlist-${symbols.join('-')}`;
+  const cacheKey = `news-watchlist-${symbols.join(',')}`;
   const cached = cacheGet<{ articles: (NewsArticle & { symbol: string })[] }>(cacheKey, WATCHLIST_NEWS_TTL);
   if (cached) {
     console.log(`[news/watchlist] serving from cache (${symbols.length} symbols)`);
