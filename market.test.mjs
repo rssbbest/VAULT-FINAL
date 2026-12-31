@@ -20,4 +20,11 @@ const flat = computeTechnicals({'1y':daily.map(p=>({...p,price:100,high:null,low
 assert.equal(flat.atr14,null);
 assert.equal(flat.rsi14,50);
 assert.equal(flat.volatilityAnnualizedPct,0);
-console.log('15 market assertions passed');
+const sample = n => computeTechnicals({'1y':daily.slice(0,n)});
+assert.equal(sample(33).macd,null);
+assert.equal(sample(34).macd,7);
+assert.equal(sample(34).macdSignal,7);
+assert.equal(sample(15).stochasticD,null);
+assert.equal(sample(16).stochasticK,88.24);
+assert.equal(sample(16).stochasticD,88.24);
+console.log('21 market assertions passed');

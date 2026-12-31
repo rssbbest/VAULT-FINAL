@@ -271,7 +271,7 @@ function rsiOf(prices: number[], period = 14): number | null {
 
 /** MACD (12, 26, 9) — returns { macd, signal, histogram } */
 function macdOf(prices: number[]): { macd: number; signal: number; histogram: number } | null {
-  if (prices.length < 35) return null;
+  if (prices.length < 34) return null;
   const ema12Series = emaSeriesOf(prices, 12);
   const ema26Series = emaSeriesOf(prices, 26);
   // Build MACD line series (only where both EMAs are defined)
@@ -290,9 +290,9 @@ function macdOf(prices: number[]): { macd: number; signal: number; histogram: nu
   return { macd: Number(macdVal.toFixed(2)), signal: Number(signalVal.toFixed(2)), histogram: Number((macdVal - signalVal).toFixed(2)) };
 }
 
-/** Stochastic %K, %D (14, 3, 3) */
+/** Fast stochastic %K, %D (14, 3) */
 function stochasticOf(highs: number[], lows: number[], closes: number[], kPeriod = 14, dPeriod = 3): { k: number; d: number } | null {
-  if (closes.length < kPeriod + dPeriod) return null;
+  if (closes.length < kPeriod + dPeriod - 1) return null;
   const kValues: number[] = [];
   for (let i = kPeriod - 1; i < closes.length; i++) {
     const periodHighs = highs.slice(i - kPeriod + 1, i + 1);
