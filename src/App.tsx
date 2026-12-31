@@ -49,9 +49,10 @@ function useBatchedWatchlistQuotes(watchlist: string[]) {
   const [quotes, setQuotes] = React.useState<Record<string, any>>({});
   const key = watchlist.join(',');
   React.useEffect(() => {
-    setQuotes({});
-    if (!key) return;
+    if (!key) { setQuotes({}); return; }
     const symbols = key.split(',');
+    const retained = new Set(symbols);
+    setQuotes(old => Object.fromEntries(Object.entries(old).filter(([sym]) => retained.has(sym))));
     let stopped = false;
     let stream: EventSource | undefined;
     let timer: ReturnType<typeof setTimeout>;
@@ -91,11 +92,13 @@ function useBatchedWatchlistQuotes(watchlist: string[]) {
         }
         if (!stopped) timer = setTimeout(run,60000);
       }
-      timer = setTimeout(finish,45000);
+      const resetIdle = () => { clearTimeout(timer); timer = setTimeout(finish,45000); };
+      resetIdle();
       try {
         stream = new EventSource('/api/stocks/quote-stream?symbols='+encodeURIComponent(key));
         stream.onmessage = event => {
           if (ended || stopped) return;
+          resetIdle();
           try {
             const {symbol,quote} = JSON.parse(event.data);
             accept(symbol,quote);
@@ -105,7 +108,7 @@ function useBatchedWatchlistQuotes(watchlist: string[]) {
         stream.onerror = finish;
       } catch { void finish(); }
     };
-    run();
+    timer = setTimeout(run,200);
     return () => { stopped=true; clearTimeout(timer); stream?.close(); controller.abort(); };
   }, [key]);
   return quotes;
