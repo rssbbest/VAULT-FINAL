@@ -3621,11 +3621,12 @@ app.get('/api/news/watchlist', async (req, res) => {
   const namesParam = (req.query.names as string || '').trim();
   if (!symbolsParam) return res.json({ articles: [] });
 
-  const symbols = symbolsParam.split(',').map(s => s.trim()).filter(Boolean).slice(0, 10); // cap at 10
+  const symbols = symbolsParam.split(',').map(s => s.trim()).filter(Boolean);
+  if (symbols.length > 100) return res.status(400).json({error:'Maximum 100 symbols per request'});
   const names = namesParam.split(',').map(s => s.trim());
 
   const WATCHLIST_NEWS_TTL = 5 * 60 * 1000;
-  const cacheKey = `news-watchlist-${symbols.join(',')}`;
+  const cacheKey = `news-watchlist-${JSON.stringify([symbols,names])}`;
   const cached = cacheGet<{ articles: (NewsArticle & { symbol: string })[] }>(cacheKey, WATCHLIST_NEWS_TTL);
   if (cached) {
     console.log(`[news/watchlist] serving from cache (${symbols.length} symbols)`);
@@ -3725,16 +3726,17 @@ app.get('/api/news/watchlist', async (req, res) => {
   // Deduplicate by URL then sort by recency
   const seen = new Set<string>();
   const dedup = allArticles.filter(n => {
-    const key = n.url || n.title;
-    if (!key || seen.has(key)) return false;
+    const key = JSON.stringify([n.symbol,n.url]);
+    if (!n.url || seen.has(key)) return false;
     seen.add(key);
     return true;
   }).sort((a, b) => {
+    if (a.publishedAt && b.publishedAt) return b.publishedAt - a.publishedAt;
     const r = (t: string) => t.includes('m ago') ? 0 : t.includes('h ago') ? 1 : 2;
     return r(a.time) - r(b.time);
   });
 
-  const result = { articles: dedup.slice(0, 20) };
+  const result = { articles: dedup };
   console.log(`[news/watchlist] ${symbols.length} symbols → ${dedup.length} articles`);
   if (dedup.length > 0) cacheSet(cacheKey, result);
   res.json(result);
@@ -5511,8 +5513,17 @@ function tlExtractRowsWithHeader(html: string): string[][] {
 // There's no permalink per blurb on this page (it's a single rolling feed),
 // so the "article" URL we hand back points at the news page itself — that's
 // still a genuine Trendlyne source link, not a search-results page.
+let pendingNewsPage: Promise<string | null> | undefined;
+function sharedNewsPage() {
+  const key = 'trendlyne-news-page';
+  const cached = cacheGet<string>(key,120000);
+  if (cached) return Promise.resolve(cached);
+  return pendingNewsPage ??= tlFetchHtml('https://trendlyne.com/news-by-trendlyne/')
+    .then(html => { if (html) cacheSet(key,html); return html; })
+    .finally(() => { pendingNewsPage = undefined; });
+}
 async function fetchTrendlyneStockNews(symbol: string, searchTerms: string[]): Promise<NewsArticle[]> {
-  const html = await tlFetchHtml('https://trendlyne.com/news-by-trendlyne/');
+  const html = await sharedNewsPage();
   if (!html) return [];
 
   // The page's main content area is one long block of <p>-separated story

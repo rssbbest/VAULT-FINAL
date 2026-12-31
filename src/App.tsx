@@ -874,8 +874,8 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
             const data = await r.json();
             if (cancelled) return;
             for (const item of data.articles || []) {
-              if (!/^https?:\/\//i.test(item.url) || seen.has(item.url)) continue;
-              seen.add(item.url);
+              if (!/^https?:\/\//i.test(item.url) || seen.has(item.symbol + ':' + item.url)) continue;
+              seen.add(item.symbol + ':' + item.url);
               articles.push({...item,publishedAt:item.publishedAt ?? null});
             }
             setArticles([...articles]);
@@ -950,7 +950,7 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
             <p className="text-[12px] text-[var(--color-ink-soft)] mt-0.5">Search for your stocks directly:</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            {watchlist.slice(0, 6).map(sym => {
+            {watchlist.map(sym => {
               const short = sym.replace(/\.(NS|BO|BSE|NSE)$/i, '');
               return (
                 <a key={sym}
@@ -997,7 +997,7 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
 
       {/* Articles — stream in as they arrive */}
       {articles.length > 0 && (() => {
-        const filtered = filterSym ? articles.filter(a => a.symbol === filterSym) : articles;
+        const filtered = filterSym ? articles.filter(a => a.symbol === filterSym) : Array.from(new Map(articles.map(a => [a.url, a] as const)).values());
         return (
         <div className="space-y-2 max-h-[32rem] overflow-y-auto custom-scrollbar pr-1">
           {filtered.map((item, i) => {
