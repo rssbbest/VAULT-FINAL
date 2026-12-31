@@ -886,12 +886,10 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
         // already IS the most recently completed session's close.
         prevClose = chartCloses[lastIdx];
       }
-    } else if (validIdx.length === 1) {
-      prevClose = chartCloses[validIdx[0]];
     } else {
-      // Fallback: use meta fields
-      prevClose = meta.regularMarketPreviousClose ?? meta.previousClose ?? meta.chartPreviousClose ?? ltp;
+      prevClose = meta.regularMarketPreviousClose ?? meta.previousClose;
     }
+    if (!Number.isFinite(prevClose) || prevClose <= 0) throw new Error('Missing prior close');
     const chg = Number((ltp - prevClose).toFixed(2));
     const chgPct = prevClose ? Number(((chg / prevClose) * 100).toFixed(2)) : 0;
 
