@@ -124,36 +124,38 @@ let externalApiLastDispatchAt = 0;
 const externalApiQueueHigh: (() => void)[] = [];
 const externalApiQueueLow: (() => void)[] = [];
 
+// A single dispatch timer reserves each slot before the next job can start.
+let dispatchTimer: ReturnType<typeof setTimeout> | undefined;
+let highStreak = 0;
+function pumpExternalQueue() {
+  if (dispatchTimer || externalApiActive >= EXTERNAL_API_MAX_CONCURRENT ||
+      !(externalApiQueueHigh.length || externalApiQueueLow.length)) return;
+  const wait = Math.max(0, EXTERNAL_API_MIN_GAP_MS - (Date.now() - externalApiLastDispatchAt));
+  dispatchTimer = setTimeout(() => {
+    dispatchTimer = undefined;
+    const high = externalApiQueueHigh.length && (!externalApiQueueLow.length || highStreak < 5);
+    const next = (high ? externalApiQueueHigh : externalApiQueueLow).shift();
+    if (!next) return;
+    highStreak = high ? highStreak+1 : 0;
+    externalApiActive++;
+    externalApiLastDispatchAt = Date.now();
+    next();
+    pumpExternalQueue();
+  },wait);
+}
 function scheduleExternalApiCall<T>(task: () => Promise<T>, priority: ApiPriority = 'low'): Promise<T> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve,reject) => {
     const queue = priority === 'high' ? externalApiQueueHigh : externalApiQueueLow;
-    const attempt = () => {
-      if (externalApiActive >= EXTERNAL_API_MAX_CONCURRENT) {
-        queue.push(attempt);
-        return;
-      }
-      const waitMs = Math.max(0, EXTERNAL_API_MIN_GAP_MS - (Date.now() - externalApiLastDispatchAt));
-      setTimeout(() => {
-        externalApiActive++;
-        externalApiLastDispatchAt = Date.now();
-        task()
-          .then(resolve, reject)
-          .finally(() => {
-            externalApiActive--;
-            // Always drain 'high' first, regardless of which lane just freed a slot.
-            const next = externalApiQueueHigh.shift() || externalApiQueueLow.shift();
-            if (next) next();
-          });
-      }, waitMs);
-    };
-    attempt();
+    queue.push(() => {
+      Promise.resolve().then(task).then(resolve,reject).finally(() => {
+        externalApiActive--;
+        pumpExternalQueue();
+      });
+    });
+    pumpExternalQueue();
   });
 }
 
-// ---------------------------------------------------------------------------
-// Simple in-memory cache — avoids hammering Yahoo/RSS on every page load.
-// Keys are arbitrary strings; TTL is in milliseconds.
-// ---------------------------------------------------------------------------
 interface CacheEntry<T> {
   data: T;
   fetchedAt: number;
@@ -782,17 +784,7 @@ async function mapInChunks<T, R>(items: T[], chunkSize: number, fn: (item: T) =>
 // in exactly one place.
 // ---------------------------------------------------------------------------
 async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Promise<any> {
-  // FIX: fetchQuoteForSymbolWithRetry calls this up to 6 times per symbol
-  // per stream cycle. For a symbol whose ticker genuinely has no coverage
-  // right now (identical 404 from Yahoo + 403 from NSE on every attempt,
-  // not an intermittent throttle), that's up to 12 outbound requests
-  // hammering two upstreams for a result we already know won't change in
-  // the next few seconds — wasted load that also (see fetchNse above)
-  // risks tripping NSE's own bot detection for everyone else. A short
-  // failure cache lets a repeat attempt within the window return instantly
-  // without hitting either provider again, while still trying fresh again
-  // on the NEXT stream cycle (~60s later, or sooner via quick-reconnect) in
-  // case it was actually transient.
+  // A short negative cache avoids immediate retries on unavailable tickers.
   const FAILURE_TTL = 15 * 1000;
   const cachedFailure = cacheGet<any>(`quote-fail-${symbol}`, FAILURE_TTL);
   if (cachedFailure && !includeExtras) return cachedFailure;
@@ -1106,6 +1098,7 @@ async function fetchQuoteViaNseDirect(symbol: string): Promise<any | null> {
 // keeps that safeguard for the stragglers that actually need it.
 // ---------------------------------------------------------------------------
 const YAHOO_QUOTE_BATCH_SIZE = 30;
+let bulkRetryAt = 0;
 
 async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, any | null>> {
   const results: Record<string, any | null> = {};
@@ -1156,46 +1149,10 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
     return response;
   }
 
-  // One whole-batch attempt: mint/reuse auth, fetch, retry once on a stale
-  // (401) crumb. Throws if it ultimately fails.
-  async function attemptWholeBatch(): Promise<Response> {
-    let auth = await getYahooCrumb();
-    try {
-      return await tryFetch(auth);
-    } catch (err: any) {
-      if (err.status === 401 && auth) {
-        yahooCrumb = '';
-        yahooCrumbFetchedAt = 0;
-        auth = await getYahooCrumb();
-        return await tryFetch(auth);
-      }
-      throw err;
-    }
-  }
-
   const bySymbol = new Map<string, any>();
+  if (Date.now() < bulkRetryAt) return results;
   try {
-    // FIX: most batch failures observed in practice are transient (a
-    // single timeout/network blip), not a hard block — but previously any
-    // single failure marked every symbol in the chunk as needing the slow
-    // one-at-a-time individual fallback. For a 30-symbol chunk, that meant
-    // one flaky request turning into up to 30 sequential retries, each
-    // with its own multi-second timeout — easily minutes of "stuck on
-    // Loading" for an entire page. Retrying the WHOLE batch once first is
-    // far cheaper and resolves the common transient case immediately;
-    // only a batch that fails TWICE in a row falls through to individual
-    // fallback for its symbols.
-    let response: Response;
-    try {
-      response = await attemptWholeBatch();
-    } catch (firstErr: any) {
-      console.warn(
-        `[quote-batch] first attempt failed for chunk [${symbols.join(',')}] ` +
-        `— status=${firstErr?.status ?? 'n/a'} message=${firstErr?.message}. Retrying once...`
-      );
-      await new Promise(r => setTimeout(r, 400));
-      response = await attemptWholeBatch();
-    }
+    const response = await tryFetch(await getYahooCrumb());
     const data: any = await response.json();
     const rows: any[] = data?.quoteResponse?.result ?? [];
     for (const row of rows) {
@@ -1208,8 +1165,12 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
     // error) — if symbols still stall after this fix, this is what tells us
     // whether it's a 401/403 (auth), 429 (explicit rate limit), a timeout
     // (hang), or something else, instead of guessing at the cause again.
+    if ([401,403,429].includes(err.status)) {
+      bulkRetryAt = Date.now() + 120000;
+      if (err.status === 401) yahooCrumbFetchedAt = 0;
+    }
     console.warn(
-      `[quote-batch] Yahoo bulk quote failed twice for chunk [${symbols.join(',')}] ` +
+      `[quote-batch] Yahoo bulk quote failed for chunk [${symbols.join(',')}] ` +
       `— status=${err?.status ?? 'n/a'} message=${err?.message}. ` +
       `Falling back to individual fetches for this chunk.`
     );
@@ -1275,146 +1236,27 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
   return results;
 }
 
-// FIX: stragglers (symbols whose whole-chunk batch failed) used to get
-// exactly ONE fetchQuoteForSymbol attempt before being reported as failed.
-// In practice, when a whole 30-symbol batch fails, it's rarely something
-// specific to THAT batch request — it's usually a brief throttle/block on
-// this server's IP/session that Yahoo just tripped. That same block often
-// still applies to the individual v8/chart endpoint for the next several
-// seconds too, so most or all of the stragglers would ALSO fail their one
-// shot — which is exactly why an entire second/third chunk of a watchlist
-// could go straight to "Price unavailable" for every symbol in it almost
-// immediately, regardless of which symbols happened to be in that chunk.
-// Fix: retry each straggler a few times with backoff before giving up, so
-// a symbol only ever reports "unavailable" after genuinely repeated
-// failures spread over several seconds — long enough for a transient
-// block to clear — not after one attempt with unlucky timing. Each
-// symbol still resolves (and calls onSymbolReady) independently and as
-// soon as IT succeeds, so cards keep popping in one at a time rather than
-// the whole chunk waiting on the slowest/most-retried symbol.
-// FIX: with 4 attempts * up to 5s backoff, a straggler that keeps failing
-// could take ~8.5s of PURE delay alone before its own fetch time — and for
-// a 63-symbol watchlist where an entire chunk goes to stragglers, that's
-// dozens of symbols each individually eligible to run close to 10s+ total.
-// That's long enough on its own to exceed most hosting platforms'/reverse
-// proxies' request timeout, which kills the whole SSE connection — at which
-// point EVERY symbol still unresolved (not just the slow one) gets marked
-// failed client-side. A per-symbol retry budget fixes the "one slow symbol"
-// case but not the "many stragglers, shared timeout" case, so this now also
-// takes a hard deadline: once elapsed time from the first attempt passes
-// STRAGGLER_DEADLINE_MS, remaining retries are skipped and whatever the
-// last (already-fetched, e.g. NSE-fallback) result was stands — bounding
-// total worst-case time regardless of watchlist size.
-// FIX: the previous 12s deadline / 4-attempt budget was tuned to avoid
-// tripping a PROXY/PLATFORM timeout — but now that the stream sends a
-// heartbeat every 8s (see quote-stream below), the connection itself can
-// stay open comfortably for much longer without being mistaken for idle.
-// That means we no longer need to rush stragglers to a verdict — a slow
-// symbol can just keep quietly retrying and pop in whenever it succeeds,
-// which is a much better experience than flashing "unavailable" on a
-// symbol that would have resolved fine 10 more seconds in. Widened to 6
-// attempts over up to ~45s; still bounded so a genuinely dead symbol
-// eventually reports failure rather than hanging forever.
-const STRAGGLER_MAX_ATTEMPTS = 6;
-const STRAGGLER_RETRY_DELAYS_MS = [800, 1800, 3000, 5000, 8000]; // between attempts 1→2 ... 5→6
-const STRAGGLER_DEADLINE_MS = 45000;
-
-async function fetchQuoteForSymbolWithRetry(symbol: string): Promise<any> {
-  const startedAt = Date.now();
-  let lastResult: any = null;
-  for (let attempt = 0; attempt < STRAGGLER_MAX_ATTEMPTS; attempt++) {
-    lastResult = await fetchQuoteForSymbol(symbol, false);
-    if (lastResult?.success) return lastResult;
-    if (Date.now() - startedAt > STRAGGLER_DEADLINE_MS) break; // budget exhausted — stop retrying, report what we have
-    if (attempt < STRAGGLER_MAX_ATTEMPTS - 1) {
-      await new Promise(r => setTimeout(r, STRAGGLER_RETRY_DELAYS_MS[attempt]));
-    }
-  }
-  return lastResult; // every attempt (Yahoo + NSE fallback inside it) failed — this is now a real, confirmed failure
-}
-
-// Runs fetchQuoteBatchYahoo over `symbols` in YAHOO_QUOTE_BATCH_SIZE-sized
-// chunks, ONE CHUNK AT A TIME.
-//
-// FIX: this used to fire all chunks via Promise.all — for a 63-symbol
-// watchlist that's 3 simultaneous requests to Yahoo's v7/finance/quote.
-// That lines up exactly with the reported symptom: the first chunk (30
-// symbols — precisely YAHOO_QUOTE_BATCH_SIZE) loads fine, and the
-// remaining chunks stall. Some of Yahoo's authenticated endpoints are
-// stricter about CONCURRENT connections per session/IP than about total
-// request volume — three requests landing at once can mean only the first
-// one is honored and the other two hang or get silently dropped, no
-// matter how well-paced or well-authenticated they are individually.
-// Serializing removes that race entirely: only ever one Yahoo request for
-// this watchlist in flight at a time. `onSymbolReady` still fires per
-// symbol as soon as its chunk resolves, so the UI keeps updating
-// progressively — it just does so 30-ish symbols at a time instead of all
-// at once, a couple seconds apart per chunk.
-async function fetchQuotesBatched(
-  symbols: string[],
-  onSymbolReady: (symbol: string, quote: any) => void
-): Promise<void> {
-  const chunks: string[][] = [];
-  for (let i = 0; i < symbols.length; i += YAHOO_QUOTE_BATCH_SIZE) {
-    chunks.push(symbols.slice(i, i + YAHOO_QUOTE_BATCH_SIZE));
-  }
-
-  const viaBatch: string[] = [];
-  const stragglers: string[] = [];
-  // FIX: chunks used to fire back-to-back with zero gap between them. If
-  // chunk 1 (30 symbols in one Yahoo request) is what trips a brief
-  // throttle, starting chunk 2 immediately after gives that throttle no
-  // chance to clear before hitting it again — which is consistent with
-  // "the SECOND batch always fails" regardless of which symbols are in
-  // it. A short pause between chunks costs a moment of extra load time
-  // but meaningfully lowers the odds of tripping the same block twice in
-  // a row.
-  const INTER_CHUNK_DELAY_MS = 800;
-  for (let ci = 0; ci < chunks.length; ci++) {
-    if (ci > 0) await new Promise(r => setTimeout(r, INTER_CHUNK_DELAY_MS));
-    const chunk = chunks[ci];
-    const batchResults = await fetchQuoteBatchYahoo(chunk).catch(() => ({} as Record<string, any>));
+// Share work across SSE connections, REST retries and overlapping watchlists.
+const quoteJobs = new Map<string, Promise<any>>();
+async function fetchQuotesBatched(symbols: string[], onSymbolReady: (symbol:string,quote:any)=>void) {
+  const unique = [...new Set(symbols)];
+  const missing = unique.filter(sym => !quoteJobs.has(sym));
+  const unavailable = (symbol:string) => ({symbol, success:false, error:'Quote unavailable'});
+  for (let i=0; i<missing.length; i+=YAHOO_QUOTE_BATCH_SIZE) {
+    const chunk = missing.slice(i,i+YAHOO_QUOTE_BATCH_SIZE);
+    const batch = fetchQuoteBatchYahoo(chunk).catch((): Record<string,any> => ({}));
     for (const symbol of chunk) {
-      const quote = batchResults[symbol];
-      if (quote) {
-        viaBatch.push(symbol);
-        onSymbolReady(symbol, quote);
-      } else {
-        stragglers.push(symbol);
-      }
+      const job = batch.then(rows => rows[symbol] ?? cacheGet<any>('quote-'+symbol,45000)
+        ?? fetchQuoteForSymbol(symbol,false))
+        .catch(() => unavailable(symbol))
+        .finally(() => quoteJobs.delete(symbol));
+      quoteJobs.set(symbol,job);
     }
   }
-
-  // FIX: this used to be a strict one-at-a-time loop, reasoned as "avoid
-  // racing the batch chunks the same way." But stragglers only show up
-  // when a whole batch already failed (see attemptWholeBatch's retry
-  // above — most transient failures never reach this point anymore). When
-  // an entire 30-symbol chunk fails, that's 30 stragglers — and forcing
-  // those through one at a time, each with its own multi-second timeout,
-  // is exactly what turned "a batch had a blip" into "the whole page sits
-  // on Loading for minutes." These calls already go through
-  // scheduleExternalApiCall underneath (inside fetchQuoteForSymbol), which
-  // caps real concurrency and paces dispatches globally — so it's safe to
-  // let them race here; the scheduler is what actually protects Yahoo/NSE,
-  // not this loop. Each straggler now also gets its own retry-with-backoff
-  // (see fetchQuoteForSymbolWithRetry above) instead of a single attempt.
-  const stragglerFailures: string[] = [];
-  await Promise.all(stragglers.map(async (symbol) => {
-    const quote = await fetchQuoteForSymbolWithRetry(symbol).catch(() => ({ symbol, success: false, error: 'Quote unavailable' }));
-    if (!quote?.success) stragglerFailures.push(symbol);
-    onSymbolReady(symbol, quote);
+  await Promise.all(unique.map(async symbol => {
+    const quote = await quoteJobs.get(symbol);
+    onSymbolReady(symbol,quote ?? unavailable(symbol));
   }));
-
-  // DIAGNOSTIC: one unambiguous line per watchlist page/request, instead of
-  // hunting through scattered [quote-batch]/[quote] lines buried in a busy
-  // console. Tells you exactly how many symbols came from the fast batch
-  // path, how many needed individual fallback, and — the important part —
-  // which ones ultimately failed even after fallback, so a run of
-  // "Price unavailable" cards has one line that explains it directly.
-  console.log(
-    `[quote-batch] summary: ${viaBatch.length} via batch, ${stragglers.length} via fallback ` +
-    `(${stragglerFailures.length} still failed${stragglerFailures.length ? ': ' + stragglerFailures.join(',') : ''})`
-  );
 }
 
 app.get('/api/stocks/quote', async (req, res) => {

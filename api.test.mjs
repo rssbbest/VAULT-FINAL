@@ -4,16 +4,33 @@ const now = Math.floor(Date.now()/1000);
 const tickers = ['M&M','TCS','INFY', ...Array.from({length:20},(_,i)=>'TEST'+i)];
 process.env.PORT='4142';
 process.env.NODE_ENV='production';
-let pageCalls=0;
+let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0;
+const chartCalls = new Map();
 globalThis.fetch = async input => {
   const url = new URL(input);
   if (url.pathname === '/news-by-trendlyne/') pageCalls++;
   if (url.pathname === '/v7/finance/quote') {
+    if (url.searchParams.get('symbols').includes('LOAD')) {
+      bulkFailures++;
+      return new Response('unauthorized',{status:401});
+    }
     return Response.json({quoteResponse:{result:url.searchParams.get('symbols').split(',').map(symbol=>({
       symbol, regularMarketPrice:110, regularMarketPreviousClose:100, regularMarketTime:now
     }))}});
   }
   if (url.pathname.startsWith('/v8/finance/chart/')) {
+    if (url.pathname.includes('/LOAD')) {
+      const ticker = url.pathname.split('/').at(-1);
+      chartCalls.set(ticker,(chartCalls.get(ticker)||0)+1);
+      peakCharts=Math.max(peakCharts,++activeCharts);
+      await new Promise(resolve=>setTimeout(resolve,800));
+      activeCharts--;
+      if (ticker==='LOAD31.NS') return new Response('missing',{status:404});
+      return Response.json({chart:{result:[{
+        meta:{symbol:ticker,regularMarketTime:now,regularMarketPrice:110,currency:'INR'},
+        timestamp:[now-86400,now],indicators:{quote:[{close:[100,110]}]}
+      }]}});
+    }
     return Response.json({chart:{result:[{
       meta:{symbol:'TCS.NS',currency:'INR',fiftyTwoWeekHigh:125,fiftyTwoWeekLow:70},
       timestamp:[now-9*86400,now-2*86400,now-86400,now],
@@ -27,7 +44,7 @@ globalThis.fetch = async input => {
 };
 try {
   await import('./build/server.cjs');
-  const get = path => request('http://127.0.0.1:4142/api/'+path,{signal:AbortSignal.timeout(15000)});
+  const get = path => request('http://127.0.0.1:4142/api/'+path,{signal:AbortSignal.timeout(35000)});
   const news = await (await get('news/top')).json();
   assert.equal(news.news.length,1);
   assert.equal(news.news[0].title,'Nifty shares rise TCS TEST19');
@@ -49,6 +66,23 @@ try {
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
   assert.ok(rows.every(x=>x.quote.chgPct===10));
   assert.ok(stream.includes('event: done'));
-  console.log('Compiled API fixtures passed');
+  const large = Array.from({length:65},(_,i)=>'LOAD'+i);
+  const query = '?symbols='+encodeURIComponent(large.join(','));
+  const [events,json] = await Promise.all([
+    get('stocks/quote-stream'+query).then(r=>r.text()),
+    get('stocks/quote'+query).then(r=>r.json())
+  ]);
+  const received = events.split('\n').filter(x=>x.startsWith('data: {')).map(x=>JSON.parse(x.slice(6))).filter(x=>x.symbol);
+  assert.equal(received.length,65);
+  assert.equal(new Set(received.map(r=>r.symbol)).size,65);
+  assert.ok(events.includes('event: done'));
+  for (const {symbol,quote} of received) {
+    assert.equal(quote.success,symbol!=='LOAD31');
+    assert.equal(json.quotes[symbol].success,quote.success);
+    assert.equal(chartCalls.get(symbol+'.NS'),1);
+  }
+  assert.ok(peakCharts<=6 && peakCharts>1);
+  assert.ok(bulkFailures>0 && bulkFailures<=3);
+  console.log('Compiled API fixtures passed. Peak chart requests:',peakCharts);
   process.exit(0);
 } catch (error) { console.error(error); process.exit(1); }
