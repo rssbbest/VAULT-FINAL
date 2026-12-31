@@ -30,7 +30,7 @@ function fmtVol(n?: number) {
 }
 function fmtCr(n?: number) {
   if (n == null || isNaN(n)) return '—';
-  return `₹${Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
+  return `${n < 0 ? '−' : ''}₹${Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
 }
 function PctBadge({ pct }: { pct?: number }) {
   if (pct == null) return <span className="text-[var(--color-ink-soft)] text-[12px]">—</span>;
@@ -139,7 +139,7 @@ function InsiderRowItem({ row }: { row: InsiderRow }) {
       </div>
       <div className="flex flex-col items-end gap-0.5 shrink-0">
         <span className="text-[12px] font-black font-tape tabular-nums text-[var(--color-ink)]">
-          {row.valueCr > 0 ? fmtCr(row.valueCr * 1e7) : (row.qty > 0 ? fmtVol(row.qty) : '—')}
+          {row.valueCr > 0 ? fmtCr(row.valueCr) : (row.qty > 0 ? fmtVol(row.qty) : '—')}
         </span>
         <span className="text-[10px] font-tape text-[var(--color-ink-soft)] truncate">{row.date}</span>
       </div>
@@ -235,7 +235,7 @@ function SectorHeatmap({ sectors }: { sectors: Sector[] }) {
             <div className="min-w-0">
               <div className="text-[9px] font-bold font-tape uppercase tracking-wide text-[var(--color-ledger-green)]/70">Leading</div>
               <div className="text-[12px] font-black font-tape text-[var(--color-ledger-green)] truncate">
-                {leader.name} <span className="tabular-nums">+{leader.pct.toFixed(2)}%</span>
+                {leader.name} <span className="tabular-nums">{leader.pct >= 0 ? '+' : ''}{leader.pct.toFixed(2)}%</span>
               </div>
             </div>
           </div>
@@ -607,12 +607,12 @@ export default function MarketsDataPanel() {
           {!finished['block-deals'] ? <CardSkeleton /> : dealsData?.success ? (
             <div className="space-y-0.5 overflow-auto max-h-[400px]">
               {(dealsTab === 'bulk'
-                ? (dealsData.bulk.length > 0 ? dealsData.bulk : dealsData.block)
-                : (dealsData.block.length > 0 ? dealsData.block : dealsData.bulk)
+                ? dealsData.bulk
+                : dealsData.block
               ).map((r, idx) => (
                 <DealRowItem key={`${r.symbol}-${idx}`} row={r} />
               ))}
-              {dealsData.bulk.length === 0 && dealsData.block.length === 0 && <Empty />}
+              {(dealsTab === 'bulk' ? dealsData.bulk : dealsData.block).length === 0 && <Empty />}
             </div>
           ) : <Empty />}
         </div>
