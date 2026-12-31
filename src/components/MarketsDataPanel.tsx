@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import {
   TrendingUp, TrendingDown, Loader2, RefreshCw,
   Activity, BarChart2, ArrowUpCircle, ArrowDownCircle, Zap, Handshake, Eye
@@ -379,9 +379,6 @@ function CardSkeleton({ rows = 4 }: { rows?: number }) {
 // hops at 250ms was adding up to 1s of pure wait before the slowest card
 // even started its own NSE round-trip.
 const STAGGER_MS = 120;
-const fetchJson = (url: string) => fetch(url).then(r => r.ok ? r.json() : null);
-const staggeredFetch = (url: string, delayMs: number) =>
-  delayMs === 0 ? fetchJson(url) : delay(delayMs).then(() => fetchJson(url));
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 export default function MarketsDataPanel() {
@@ -413,50 +410,51 @@ export default function MarketsDataPanel() {
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const fetchAll = useCallback(async () => {
-    if (document.visibilityState === 'hidden') return;
-    setLoading(true);
-    try {
-      const [m, a, w, f, s, d, i] = await Promise.allSettled([
-        staggeredFetch('/api/market/movers', 0),
-        staggeredFetch('/api/market/most-active', 0),
-        staggeredFetch('/api/market/52week', 0),
-        staggeredFetch('/api/market/fii-dii', 1 * STAGGER_MS),
-        staggeredFetch('/api/market/sectors', 2 * STAGGER_MS),
-        staggeredFetch('/api/market/block-deals', 3 * STAGGER_MS),
-        staggeredFetch('/api/market/insider-trading', 4 * STAGGER_MS),
-      ]);
-      if (m.status === 'fulfilled' && m.value) setMoversData(m.value);
-      if (a.status === 'fulfilled' && a.value) setActiveData(a.value);
-      if (w.status === 'fulfilled' && w.value) setWeekData(w.value);
-      if (f.status === 'fulfilled' && f.value) setFiiData(f.value);
-      if (s.status === 'fulfilled' && s.value) setSectorData(s.value);
-      if (d.status === 'fulfilled' && d.value) setDealsData(d.value);
-      if (i.status === 'fulfilled' && i.value) setInsiderData(i.value);
-      setLastUpdated(new Date());
-    } catch { /* silent */ } finally {
-      setLoading(false);
-      setHasLoadedOnce(true);
-    }
-  }, []);
-
+  const [finished,setFinished] = useState<Record<string,boolean>>({});
   useEffect(() => {
-    // Fire-and-forget: tell the server to pre-warm all market caches NOW.
-    // By the time our staggered real requests arrive below, the server has
-    // already cached the NSE responses and each card resolves in <5ms.
-    fetch('/api/market/warm', { method: 'POST' }).catch(() => {});
-
-    fetchAll();
-    intervalRef.current = setInterval(() => {
-      if (document.visibilityState !== 'hidden') fetchAll();
-    }, 5 * 60 * 1000); // 5-min refresh
-    const onVis = () => {
-      if (document.visibilityState === 'visible') { fetchAll(); }
-      else { if (intervalRef.current) { clearInterval(intervalRef.current); intervalRef.current = null; } }
+    const controller = new AbortController();
+    const {signal} = controller;
+    let busy = false;
+    const cards = [
+      ['movers',setMoversData,0], ['most-active',setActiveData,0],
+      ['52week',setWeekData,0], ['fii-dii',setFiiData,1],
+      ['sectors',setSectorData,2], ['block-deals',setDealsData,3],
+      ['insider-trading',setInsiderData,4]
+    ] as const;
+    async function refresh() {
+      if (busy || signal.aborted || document.hidden) return;
+      busy = true;
+      setLoading(true);
+      await Promise.allSettled(cards.map(async ([path,update,offset]) => {
+        if (offset) await delay(offset * STAGGER_MS);
+        if (signal.aborted) return;
+        try {
+          const response = await fetch('/api/market/'+path,{
+            signal:AbortSignal.any([signal,AbortSignal.timeout(60000)])
+          });
+          const data = response.ok ? await response.json() : null;
+          if (!signal.aborted) {
+            update(data);
+            if (data?.success) setLastUpdated(new Date());
+          }
+        } catch {
+          if (!signal.aborted) update(null);
+        } finally {
+          if (!signal.aborted) setFinished(old=>({...old,[path]:true}));
+        }
+      }));
+      busy = false;
+      if (!signal.aborted) { setLoading(false); setHasLoadedOnce(true); }
+    }
+    void refresh();
+    intervalRef.current = setInterval(refresh,300000);
+    document.addEventListener('visibilitychange',refresh);
+    return () => {
+      controller.abort();
+      document.removeEventListener('visibilitychange',refresh);
+      if (intervalRef.current) clearInterval(intervalRef.current);
     };
-    document.addEventListener('visibilitychange', onVis);
-    return () => { document.removeEventListener('visibilitychange', onVis); if (intervalRef.current) clearInterval(intervalRef.current); };
-  }, [fetchAll, retryKey]);
+  },[retryKey]);
 
   const fmtTime = (d: Date) => d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 
@@ -490,7 +488,7 @@ export default function MarketsDataPanel() {
         </button>
       </div>
 
-      {loading && !hasLoadedOnce && (
+      {loading && !hasLoadedOnce && !Object.keys(finished).length && (
         <div className="flex items-center gap-2 py-6 justify-center text-[var(--color-ink-soft)]">
           <Loader2 className="w-4 h-4 animate-spin" />
           <span className="text-xs font-tape">Loading market data…</span>
@@ -511,7 +509,7 @@ export default function MarketsDataPanel() {
               <TabPill active={moversTab === 'losers'} onClick={() => setMoversTab('losers')}>Losers</TabPill>
             </div>
           </div>
-          {!hasLoadedOnce ? <CardSkeleton /> : moversData?.success ? (
+          {!finished['movers'] ? <CardSkeleton /> : moversData?.success ? (
             <div className="space-y-0.5 overflow-y-auto max-h-[320px]">
               {(moversTab === 'gainers' ? moversData.gainers : moversData.losers).slice(0, 15).map(r => (
                 <StockRow key={r.symbol} row={r}
@@ -536,7 +534,7 @@ export default function MarketsDataPanel() {
               <TabPill active={activeTab === 'value'} onClick={() => setActiveTab('value')}>Value</TabPill>
             </div>
           </div>
-          {!hasLoadedOnce ? <CardSkeleton /> : activeData?.success ? (
+          {!finished['most-active'] ? <CardSkeleton /> : activeData?.success ? (
             <div className="space-y-0.5 overflow-y-auto max-h-[320px]">
               {(activeTab === 'volume' ? activeData.byVolume : activeData.byValue).slice(0, 12).map(r => (
                 <StockRow key={r.symbol} row={r}
@@ -563,7 +561,7 @@ export default function MarketsDataPanel() {
               <TabPill active={weekTab === 'low'} onClick={() => setWeekTab('low')}>New Lows</TabPill>
             </div>
           </div>
-          {!hasLoadedOnce ? <CardSkeleton /> : weekData?.success ? (
+          {!finished['52week'] ? <CardSkeleton /> : weekData?.success ? (
             <div className="space-y-0.5 overflow-y-auto max-h-[320px]">
               {(weekTab === 'high' ? weekData.highs : weekData.lows).slice(0, 12).map(r => (
                 <StockRow key={r.symbol} row={r}
@@ -588,7 +586,7 @@ export default function MarketsDataPanel() {
           <div className="flex items-center justify-between mb-3">
             <SectionHead icon={<ArrowUpCircle className="w-4 h-4" />} label="FII / DII Activity" color="#3B82F6" />
           </div>
-          {!hasLoadedOnce ? <CardSkeleton rows={2} /> : fiiData?.success ? (
+          {!finished['fii-dii'] ? <CardSkeleton rows={2} /> : fiiData?.success ? (
             <FiiDiiCard data={fiiData.latest} />
           ) : <Empty />}
         </div>
@@ -606,7 +604,7 @@ export default function MarketsDataPanel() {
               </TabPill>
             </div>
           </div>
-          {!hasLoadedOnce ? <CardSkeleton /> : dealsData?.success ? (
+          {!finished['block-deals'] ? <CardSkeleton /> : dealsData?.success ? (
             <div className="space-y-0.5 overflow-auto max-h-[400px]">
               {(dealsTab === 'bulk'
                 ? (dealsData.bulk.length > 0 ? dealsData.bulk : dealsData.block)
@@ -624,7 +622,7 @@ export default function MarketsDataPanel() {
           <div className="flex items-center justify-between mb-3">
             <SectionHead icon={<Eye className="w-4 h-4" />} label="Insider Trading" color="#DB2777" />
           </div>
-          {!hasLoadedOnce ? <CardSkeleton rows={3} /> : insiderData?.success ? (
+          {!finished['insider-trading'] ? <CardSkeleton rows={3} /> : insiderData?.success ? (
             <div className="space-y-0.5 overflow-auto max-h-[400px]">
               {insiderData.trades.map((r, idx) => (
                 <InsiderRowItem key={`${r.symbol}-${idx}`} row={r} />
@@ -640,7 +638,7 @@ export default function MarketsDataPanel() {
         <div className="mb-3">
           <SectionHead icon={<BarChart2 className="w-4 h-4" />} label="Sector Heatmap · NIFTY Indices" color="var(--color-brass)" />
         </div>
-        {!hasLoadedOnce ? (
+        {!finished['sectors'] ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 animate-pulse">
             {Array.from({ length: 12 }).map((_, i) => (
               <div key={i} className="h-[68px] rounded-xl bg-[var(--color-ink-soft)]/8" />
