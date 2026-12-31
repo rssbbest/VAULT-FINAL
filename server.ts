@@ -2309,7 +2309,7 @@ app.get('/api/indices', async (_req, res) => {
       const closeSeries: number[] = safeArray(
         data.chart?.result?.[0]?.indicators?.quote?.[0]?.close
       );
-      const resolved = resolveLivePriceAndPrevClose(timestamps, closeSeries, value);
+      const resolved = resolveLivePriceAndPrevClose(timestamps, closeSeries, value, meta.regularMarketTime);
       const derivedPrevClose = resolved ? resolved.prev : null;
       const prevClose = derivedPrevClose
         ?? meta.chartPreviousClose
@@ -4399,7 +4399,8 @@ let yahooUniversePromise: Promise<any[]> | null = null;
 function resolveLivePriceAndPrevClose(
   timestamps: number[],
   closes: any[],
-  liveMetaPrice: number
+  liveMetaPrice: number,
+  tradeTime?: number
 ): { price: number; prev: number } | null {
   const validIdx: number[] = [];
   for (let i = 0; i < closes.length; i++) {
@@ -4409,9 +4410,9 @@ function resolveLivePriceAndPrevClose(
 
   const lastIdx = validIdx[validIdx.length - 1];
   const lastBarDate = timestamps[lastIdx] ? istDateKeyFromEpoch(timestamps[lastIdx]) : null;
-  const todayStr = todayIST();
+  const tradeDay = tradeTime ? istDateKeyFromEpoch(tradeTime) : todayIST();
 
-  if (lastBarDate === todayStr) {
+  if (lastBarDate === tradeDay) {
     // Last bar IS today's (live/in-progress) session.
     if (validIdx.length < 2) return null;
     return { price: closes[lastIdx], prev: closes[validIdx[validIdx.length - 2]] };
@@ -4441,10 +4442,11 @@ async function fetchOneYahooSymbol(rawSym: string): Promise<any | null> {
     const quotes = result?.indicators?.quote?.[0];
     const closeSeries: number[] = safeArray(quotes?.close);
     const timestamps: number[] = safeArray(result?.timestamp);
-    const resolved = resolveLivePriceAndPrevClose(timestamps, closeSeries, meta.regularMarketPrice);
+    const resolved = resolveLivePriceAndPrevClose(timestamps, closeSeries, meta.regularMarketPrice, meta.regularMarketTime);
 
     const price = resolved ? resolved.price : meta.regularMarketPrice;
-    const prev  = resolved ? resolved.prev : (meta.regularMarketPreviousClose ?? meta.previousClose ?? price);
+    const prev = resolved ? resolved.prev : (meta.regularMarketPreviousClose ?? meta.previousClose);
+    if (!Number.isFinite(prev) || prev <= 0) return null;
     const pct = prev ? Number(((price - prev) / prev * 100).toFixed(2)) : 0;
 
     const baseSym = sym.replace(/\.NS$/, '').replace('%26', '&');
@@ -4611,8 +4613,9 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
   snapshotPromise = (async (): Promise<MarketSnapshot> => {
     // SOURCE 1: NSE live universe
     try {
-      const rows = await fetchNseUniverse();
-      const stocks = rows.map(mapUniverseRow).filter(s => typeof s.pct === 'number');
+      const rows = await Promise.race([fetchNseUniverse(),new Promise<never>((_,reject) =>
+        setTimeout(()=>reject(new Error('NSE snapshot deadline')),5000))]);
+      const stocks = rows.map(mapUniverseRow).filter(s => s.symbol && !UNIVERSE_INDEX_CANDIDATES.includes(s.symbol) && Number.isFinite(s.pct));
       if (stocks.length >= 10) {
         // Rank by pct rather than filtering on sign first. On a flat/closed
         // session pct can be 0 (or very near it) for almost every stock —
@@ -4621,8 +4624,8 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
         // top/bottom N by pct so the panel shows the prior session's actual
         // best/worst performers instead of going blank.
         const byPctDesc = [...stocks].sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0));
-        const gainers = byPctDesc.slice(0, 20);
-        const losers  = [...byPctDesc].reverse().slice(0, 20);
+        const gainers = byPctDesc.filter(r => r.pct > 0).slice(0, 20);
+        const losers  = byPctDesc.filter(r => r.pct < 0).reverse().slice(0, 20);
         const active  = [...stocks].sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
         const snap = { gainers, losers, active, stocks, source: 'nse-live' };
         snapshotCache = { data: snap, fetchedAt: Date.now(), dateIST: todayIST() };
@@ -4640,8 +4643,8 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
         // sign first, so a flat/closed session still shows real top/bottom
         // performers instead of an empty list.
         const byPctDesc = [...stocks].sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0));
-        const gainers = byPctDesc.slice(0, 20);
-        const losers  = [...byPctDesc].reverse().slice(0, 20);
+        const gainers = byPctDesc.filter(r => r.pct > 0).slice(0, 20);
+        const losers  = byPctDesc.filter(r => r.pct < 0).reverse().slice(0, 20);
         const active  = [...stocks].filter(s => s.volume != null).sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
         const snap = { gainers, losers, active, stocks, source: 'yahoo-fallback' };
         snapshotCache = { data: snap, fetchedAt: Date.now(), dateIST: todayIST() };

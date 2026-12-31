@@ -8,6 +8,10 @@ let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0;
 const chartCalls = new Map();
 globalThis.fetch = async input => {
   const url = new URL(input);
+  if (url.pathname === '/api/equity-stockIndices') {
+    return Response.json({data:[{symbol:'NIFTY 500',pChange:99},
+      ...Array.from({length:13},(_,i)=>({symbol:'EQ'+i,lastPrice:100+i,pChange:i-6}))]});
+  }
   if (url.pathname === '/news-by-trendlyne/') pageCalls++;
   if (url.pathname === '/v7/finance/quote') {
     if (url.searchParams.get('symbols').includes('LOAD')) {
@@ -66,6 +70,9 @@ try {
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
   assert.ok(rows.every(x=>x.quote.chgPct===10));
   assert.ok(stream.includes('event: done'));
+  const movers = await (await get('market/movers')).json();
+  assert.deepEqual(movers.gainers.map(x=>x.pct),[6,5,4,3,2,1]);
+  assert.deepEqual(movers.losers.map(x=>x.pct),[-6,-5,-4,-3,-2,-1]);
   const large = Array.from({length:65},(_,i)=>'LOAD'+i);
   const query = '?symbols='+encodeURIComponent(large.join(','));
   const [events,json] = await Promise.all([
