@@ -11,6 +11,8 @@
 // -----------------------------------------------------------------------------
 
 export interface HistoryPoint {
+  high?: number | null;
+  low?: number | null;
   date: string;
   price: number;
   pctChange: number;
@@ -255,17 +257,14 @@ function emaOf(prices: number[], period: number): number | null {
 
 function rsiOf(prices: number[], period = 14): number | null {
   if (prices.length < period + 1) return null;
-  const recent = prices.slice(-(period + 1));
-  let gains = 0;
-  let losses = 0;
-  for (let i = 1; i < recent.length; i++) {
-    const diff = recent[i] - recent[i - 1];
-    if (diff >= 0) gains += diff;
-    else losses += -diff;
+  let avgGain = 0, avgLoss = 0;
+  for (let i = 1; i < prices.length; i++) {
+    const diff = prices[i] - prices[i-1];
+    const weight = i <= period ? 1 : (period-1)/period;
+    avgGain = weight * avgGain + Math.max(diff,0)/period;
+    avgLoss = weight * avgLoss + Math.max(-diff,0)/period;
   }
-  const avgGain = gains / period;
-  const avgLoss = losses / period;
-  if (avgLoss === 0) return 100;
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
   const rs = avgGain / avgLoss;
   return 100 - 100 / (1 + rs);
 }
@@ -331,7 +330,7 @@ function cciOf(highs: number[], lows: number[], closes: number[], period = 20): 
   return Number(((slice[slice.length - 1] - mean) / (0.015 * meanDeviation)).toFixed(2));
 }
 
-/** ATR (14) — using close-only series (approximated as high=close, low=close) */
+/** ATR (14) — Wilder smoothing */
 function atrOf(highs: number[], lows: number[], closes: number[], period = 14): number | null {
   if (closes.length < period + 1) return null;
   const trs: number[] = [];
@@ -341,8 +340,9 @@ function atrOf(highs: number[], lows: number[], closes: number[], period = 14): 
     const lc = Math.abs(lows[i] - closes[i - 1]);
     trs.push(Math.max(hl, hc, lc));
   }
-  const slice = trs.slice(-period);
-  return Number((slice.reduce((a, b) => a + b, 0) / period).toFixed(2));
+  let atr = trs.slice(0,period).reduce((a,b)=>a+b,0)/period;
+  for (const tr of trs.slice(period)) atr = (atr*(period-1)+tr)/period;
+  return Number(atr.toFixed(2));
 }
 
 /** Bollinger Bands (20, 2) */
@@ -378,7 +378,7 @@ export function computeTechnicals(
 ): TechnicalsResult | null {
   // Use the longest series available so SMA200 etc. can resolve when possible,
   // but still produce a result from a shorter window for newer/thin tickers.
-  const preference = ['max', '5y', '3y', '1y', '6mo', '3mo', '1mo', '1wk'];
+  const preference = ['2y','1y','9mo','6mo','3mo','1mo'];
   let rangeUsed: string | null = null;
   let series: HistoryPoint[] | undefined;
   for (const r of preference) {
@@ -390,10 +390,10 @@ export function computeTechnicals(
   const prices = series.map(p => p.price);
   const lastPrice = prices[prices.length - 1];
 
-  // For indicators that need H/L, approximate from close series
-  // (we don't store OHLC in HistoryPoint — only close prices)
-  const highs = prices; // approximate
-  const lows = prices;  // approximate
+  const highs = series.map(p => p.high ?? NaN);
+  const lows = series.map(p => p.low ?? NaN);
+  const valid = (n: number) => series!.slice(-n).every(p => p.high != null && p.low != null &&
+    Number.isFinite(p.high) && Number.isFinite(p.low) && p.high >= p.low);
 
   // SMAs
   const sma20 = smaOf(prices, 20);
@@ -419,51 +419,40 @@ export function computeTechnicals(
   const macdBias: 'Buy' | 'Sell' | 'Neutral' = macdResult == null ? 'Neutral' : macdResult.histogram > 0 ? 'Buy' : macdResult.histogram < 0 ? 'Sell' : 'Neutral';
 
   // Stochastic
-  const stochResult = stochasticOf(highs, lows, prices);
+  const stochResult = valid(16) ? stochasticOf(highs, lows, prices) : null;
   const stochasticK = stochResult?.k ?? null;
   const stochasticD = stochResult?.d ?? null;
   const stochasticSignal: 'Buy' | 'Sell' | 'Neutral' =
     stochasticK == null ? 'Neutral' : stochasticK < 20 ? 'Buy' : stochasticK > 80 ? 'Sell' : 'Neutral';
 
   // Williams %R
-  const williamsR = williamsROf(highs, lows, prices);
+  const williamsR = valid(14) ? williamsROf(highs, lows, prices) : null;
   const williamsRSignal: 'Buy' | 'Sell' | 'Neutral' =
     williamsR == null ? 'Neutral' : williamsR < -80 ? 'Buy' : williamsR > -20 ? 'Sell' : 'Neutral';
 
   // CCI
-  const cci20 = cciOf(highs, lows, prices);
+  const cci20 = valid(20) ? cciOf(highs, lows, prices) : null;
   const cciSignal: 'Buy' | 'Sell' | 'Neutral' =
     cci20 == null ? 'Neutral' : cci20 < -100 ? 'Buy' : cci20 > 100 ? 'Sell' : 'Neutral';
 
-  // ADX (approximate using close-only directional movement)
-  // True ADX needs +DI/-DI; with close-only we can approximate ADX strength
-  // from the consistency of directional moves over 14 periods
   let adx14: number | null = null;
   let adxSignal: 'Strong Trend' | 'Weak Trend' | 'Neutral' = 'Neutral';
-  if (prices.length >= 28) {
-    const period = 14;
-    const slice = prices.slice(-period - 1);
-    let plusDM = 0; let minusDM = 0; let tr = 0;
-    for (let i = 1; i < slice.length; i++) {
-      const up = slice[i] - slice[i - 1];
-      const down = slice[i - 1] - slice[i];
-      plusDM += up > 0 && up > down ? up : 0;
-      minusDM += down > 0 && down > up ? down : 0;
-      tr += Math.abs(slice[i] - slice[i - 1]);
+  if (prices.length >= 28 && valid(prices.length)) {
+    let plus = 0, minus = 0, adx = 0;
+    for (let i = 1; i < prices.length; i++) {
+      const up = highs[i] - highs[i-1], down = lows[i-1] - lows[i];
+      const weight = i <= 14 ? 1 : 13/14;
+      plus = weight * plus + (up > down && up > 0 ? up : 0);
+      minus = weight * minus + (down > up && down > 0 ? down : 0);
+      if (i < 14) continue;
+      // The common true range denominator cancels in DX.
+      const dx = plus + minus ? 100*Math.abs(plus-minus)/(plus+minus) : 0;
+      adx = (i <= 27 ? adx : adx*13/14) + dx/14;
     }
-    if (tr > 0) {
-      const plusDI = (plusDM / tr) * 100;
-      const minusDI = (minusDM / tr) * 100;
-      const diSum = plusDI + minusDI;
-      adx14 = diSum > 0 ? Number((Math.abs(plusDI - minusDI) / diSum * 100).toFixed(2)) : 0;
-      adxSignal = adx14 >= 25 ? 'Strong Trend' : adx14 >= 20 ? 'Weak Trend' : 'Neutral';
-    }
+    adx14 = Number(adx.toFixed(2));
+    adxSignal = adx14 >= 25 ? 'Strong Trend' : adx14 >= 20 ? 'Weak Trend' : 'Neutral';
   }
-
-  // ATR
-  const atr14 = atrOf(highs, lows, prices);
-
-  // Bollinger Bands
+  const atr14 = valid(prices.length) ? atrOf(highs, lows, prices) : null;
   const bollinger = bollingerOf(prices);
   const bollingerUpper = bollinger?.upper ?? null;
   const bollingerMid = bollinger?.mid ?? null;

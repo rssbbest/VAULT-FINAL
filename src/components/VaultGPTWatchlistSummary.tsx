@@ -75,10 +75,10 @@ async function fetchWatchlistQuotes(symbols: string[]): Promise<QuoteData[]> {
       const timer = setTimeout(() => controller.abort(), 9000);
 
       const [quoteRes, historyResults] = await Promise.all([
-        fetch(`/api/stocks/quote?symbols=${trimmed.join(',')}`, { signal: controller.signal }),
+        fetch(`/api/stocks/quote?symbols=${encodeURIComponent(trimmed.join(','))}`, { signal: controller.signal }),
         Promise.allSettled(
           trimmed.map(sym =>
-            fetch(`/api/stocks/history?symbol=${sym}&range=1mo`, { signal: controller.signal })
+            fetch(`/api/stocks/history?symbol=${encodeURIComponent(sym)}&range=1mo`, { signal: controller.signal })
               .then(r => r.json())
           )
         ),

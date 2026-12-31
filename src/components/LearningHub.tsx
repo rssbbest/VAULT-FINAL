@@ -333,7 +333,7 @@ export default function LearningHub({ onBack }: { onBack?: () => void }) {
 
   if (selected) return (
     <div style={{ minHeight: '100vh', background: 'var(--color-paper)', color: 'var(--color-ink)' }}>
-      <header style={{ borderBottom: '1px solid var(--color-rule)', padding: '12px 24px', sticky: 'top', background: 'var(--color-paper)' }}>
+      <header style={{ borderBottom: '1px solid var(--color-rule)', padding: '12px 24px', position: 'sticky', top: 0, background: 'var(--color-paper)' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <BookOpen style={{ width: 16, height: 16, color: 'var(--color-brass)' }} />
           <span style={{ fontFamily: 'var(--font-display)', fontWeight: 700, fontSize: 15 }}>Market School</span>

@@ -1,3 +1,4 @@
+import {startDate} from '../utils/window';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Search,
@@ -473,98 +474,16 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
   const [showVolume, setShowVolume] = useState(true);
   const [hovered, setHovered] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-
-  // Uses REAL open/high/low/close from the exchange feed (server now returns
-  // these for every range) instead of approximating O/H/L from day-over-day
-  // close movement. Falls back to a close-only approximation only for the
-  // rare bar where the upstream feed is missing an O/H/L field, so the chart
-  // never renders a flat/zero-range candle.
-  //
-  // CORRECTED: the daily-interval feed (used for 1wk/1mo/3mo/etc.) frequently
-  // omits open/high/low specifically for TODAY's still-forming bar — Yahoo
-  // only backfills a daily bar's OHLC once the session closes. That's exactly
-  // the case a trader looks at most often, and it was falling through to the
-  // close-to-close synthetic approximation, giving an "Open" that didn't
-  // match the real Day Open shown in the stat tiles / intraday price chart.
-  // Fix: before resorting to the synthetic approximation, check if we already
-  // have the real intraday '1d' series for the same calendar date — if so,
-  // derive today's Open/High/Low directly from those real exchange ticks
-  // (first tick = open, min/max of ticks = low/high) instead of guessing.
   const displayBars: OHLCBar[] = useMemo(() => {
-    const series = seriesMap[range] || seriesMap['1mo'] || [];
-    if (series.length < 2) return [];
-    const intradaySeries = seriesMap['1d'] || [];
-    const todayDateKey = intradaySeries.length > 0 ? (intradaySeries[0] as any).date?.slice(0, 10) : null;
-    const intradayOhlc = (() => {
-      if (!todayDateKey || intradaySeries.length === 0) return null;
-      const prices = intradaySeries.map((p: any) => p.price).filter((v: number) => typeof v === 'number');
-      if (prices.length === 0) return null;
-      return {
-        open: (intradaySeries[0] as any).open ?? prices[0],
-        high: Math.max(...intradaySeries.map((p: any) => p.high ?? p.price)),
-        low: Math.min(...intradaySeries.map((p: any) => p.low ?? p.price)),
-      };
-    })();
-
-    return series.map((pt: any, i) => {
-      const prev = series[i - 1]?.price ?? pt.price;
-      const hasRealOhlc = pt.open != null && pt.high != null && pt.low != null;
-      if (hasRealOhlc) {
-        return {
-          date: pt.date?.slice(0, 10) || '',
-          open: pt.open,
-          high: pt.high,
-          low: pt.low,
-          close: pt.price,
-          volume: pt.volume ?? 0,
-        };
-      }
-      // Missing OHLC on this bar — if it's today's bar and we have the real
-      // intraday series for today, use that instead of the synthetic guess.
-      const barDateKey = pt.date?.slice(0, 10) || '';
-      if (intradayOhlc && barDateKey === todayDateKey) {
-        return {
-          date: barDateKey,
-          open: intradayOhlc.open,
-          high: intradayOhlc.high,
-          low: intradayOhlc.low,
-          close: pt.price,
-          volume: pt.volume ?? 0,
-        };
-      }
-      // Fallback approximation (only hit if the upstream feed omitted OHLC
-      // for this particular bar) — kept narrow and clearly bounded by the
-      // actual close-to-close move rather than an arbitrary multiplier.
-      const isUp = pt.price >= prev;
-      const dayMove = Math.abs(pt.price - prev);
-      const halfSpread = dayMove * 0.4;
-      const wickExtra = dayMove * 0.15;
-      return {
-        date: barDateKey,
-        open: isUp ? pt.price - halfSpread : pt.price + halfSpread,
-        high: Math.max(pt.price, prev) + wickExtra,
-        low: Math.min(pt.price, prev) - wickExtra,
-        close: pt.price,
-        volume: pt.volume ?? 0,
-      };
+    const series = seriesMap[range] || [];
+    return series.flatMap(pt => {
+      if (pt.open == null || pt.high == null || pt.low == null ||
+          pt.high < Math.max(pt.open,pt.price) || pt.low > Math.min(pt.open,pt.price)) return [];
+      return [{ date: pt.date.slice(0,10), open: pt.open, high: pt.high, low: pt.low,
+        close: pt.price, volume: pt.volume ?? 0 }];
     });
   }, [seriesMap, range]);
-
-  // True if every bar currently on screen came from real exchange OHLC
-  // (including today's bar backfilled from the real intraday series above) —
-  // drives the disclaimer footnote.
-  const usingRealOhlc = useMemo(() => {
-    const series = seriesMap[range] || seriesMap['1mo'] || [];
-    if (series.length === 0) return false;
-    const intradaySeries = seriesMap['1d'] || [];
-    const todayDateKey = intradaySeries.length > 0 ? (intradaySeries[0] as any).date?.slice(0, 10) : null;
-    return series.every((pt: any) => {
-      if (pt.open != null && pt.high != null && pt.low != null) return true;
-      const barDateKey = pt.date?.slice(0, 10) || '';
-      return !!todayDateKey && barDateKey === todayDateKey && intradaySeries.length > 0;
-    });
-  }, [seriesMap, range]);
-
+  const usingRealOhlc = displayBars.length === seriesMap[range]?.length;
   const overlayValues: { ma: number | null; bbUpper: number | null; bbLower: number | null }[] = useMemo(() => {
     return displayBars.map((_, i) => {
       if (maType === 'EMA20' && i >= 19) {
@@ -612,10 +531,8 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
     );
   }
 
-  const step = Math.max(1, Math.floor(displayBars.length / 90));
-  const bars = displayBars.filter((_, i) => i % step === 0 || i === displayBars.length - 1);
-  const overlays = overlayValues.filter((_, i) => i % step === 0 || i === displayBars.length - 1);
-
+  const bars = displayBars;
+  const overlays = overlayValues;
   const W = 800;
   const PRICE_H = showVolume ? 230 : 280;
   const VOL_H = showVolume ? 60 : 0;
@@ -867,7 +784,7 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
         {maType !== 'none' && ` · Amber = ${maType}${maType === 'BB20' ? ' (±2σ Bollinger Bands)' : ''}`}
         {showVolume && ' · Volume bars at bottom'}
         {patternBars.length > 0 && ' · Patterns labelled on recent candles'}
-        {usingRealOhlc ? ' · Real exchange OHLC' : ' · OHLC approximated from daily close data (real OHLC unavailable for this range)'}
+        {usingRealOhlc ? ' · Real exchange OHLC' : ' · Incomplete candles omitted'}
       </p>
     </div>
   );
@@ -1101,7 +1018,7 @@ function CompanyProfilePanel({ symbol }: { symbol: string }) {
     setError(null);
     setProfile(null);
     setExpanded(false);
-    fetch(`/api/stocks/profile?symbol=${symbol}`)
+    fetch(`/api/stocks/profile?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -1224,7 +1141,7 @@ function EarningsPanel({ symbol }: { symbol: string }) {
     setLoading(true);
     setError(null);
     setQuarters([]);
-    fetch(`/api/stocks/results?symbol=${symbol}`)
+    fetch(`/api/stocks/results?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -1444,7 +1361,7 @@ function ShareholdingPatternPanel({ symbol }: { symbol: string }) {
     setLoading(true);
     setError(null);
     setData(null);
-    fetch(`/api/stocks/shareholding?symbol=${symbol}`)
+    fetch(`/api/stocks/shareholding?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -1595,7 +1512,7 @@ function SectorPeerPanel({ symbol, currentPrice }: { symbol: string; currentPric
     setLoading(true);
     setError(null);
     setSectorData(null);
-    fetch(`/api/stocks/sector-peers?symbol=${symbol}`)
+    fetch(`/api/stocks/sector-peers?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -1736,7 +1653,7 @@ function InsiderTradesPanel({ symbol }: { symbol: string }) {
     setSource(null);
 
     // Fetch insider trades from NSE; falls back to Trendlyne server-side if NSE is unavailable.
-    fetch(`/api/stocks/insiders?symbol=${symbol}`)
+    fetch(`/api/stocks/insiders?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(data => {
         if (cancelled) return;
@@ -1837,7 +1754,7 @@ function QuarterlyResultsPanel({ symbol }: { symbol: string }) {
     setLoading(true);
     setError(null);
     setData(null);
-    fetch(`/api/stocks/results?symbol=${symbol}`)
+    fetch(`/api/stocks/results?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(d => {
         if (cancelled) return;
@@ -1976,7 +1893,7 @@ function BulkBlockDealsPanel({ symbol }: { symbol: string }) {
     setDeals([]);
     setSource(null);
 
-    fetch(`/api/stocks/deals?symbol=${symbol}`)
+    fetch(`/api/stocks/deals?symbol=${encodeURIComponent(symbol)}`)
       .then(r => r.json())
       .then(data => {
         if (cancelled) return;
@@ -2162,9 +2079,10 @@ export default function ScreenerSection({
   useEffect(() => {
     if (!selectedStockSymbol) { setQuote(null); return; }
     let cancelled = false;
+    setQuote(null);
     setLoadingQuote(true);
     const fetchQuote = () => {
-      fetch(`/api/stocks/quote?symbols=${selectedStockSymbol}`)
+      fetch(`/api/stocks/quote?symbols=${encodeURIComponent(selectedStockSymbol)}`)
         .then(res => res.json())
         .then(data => { if (!cancelled) { setQuote(data.quotes?.[selectedStockSymbol] || null); setLoadingQuote(false); } })
         .catch(() => { if (!cancelled) { setQuote({ symbol: selectedStockSymbol, success: false, error: 'Live price unavailable right now.' }); setLoadingQuote(false); } });
@@ -2176,75 +2094,42 @@ export default function ScreenerSection({
 
   // --- Historical data ---
   useEffect(() => {
-    if (!selectedStockSymbol) {
-      setSeriesMap({});
-      return;
-    }
-    let cancelled = false;
-    setHistoryLoading(true);
-    setHistoryError(null);
     setSeriesMap({});
-
-    Promise.all([
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=1d`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=1wk`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=15d`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=1mo`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=2mo`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=3mo`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=6mo`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=9mo`).then(r => r.json()),
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=ytd`).then(r => r.json()),
-    ]).then(([oneDay, oneWeek, fifteenDay, oneMo, twoMo, threeMo, sixMo, nineMo, ytdData]) => {
-      if (cancelled) return;
-      if (!oneMo.success && !threeMo.success) {
-        setHistoryError(oneMo.error || threeMo.error || 'Historical price data is temporarily unavailable.');
+    setHistoryError(null);
+    setHistoryLoading(!!selectedStockSymbol);
+    if (!selectedStockSymbol) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    async function read(range: ChartRange): Promise<HistoryPoint[]> {
+      try {
+        const r = await fetch(`/api/stocks/history?symbol=${encodeURIComponent(selectedStockSymbol!)}&range=${range}`, {signal});
+        if (!r.ok) return [];
+        const data = await r.json();
+        return data.success && Array.isArray(data.series) ? data.series : [];
+      } catch { return []; }
+    }
+    const daily: ChartRange[] = ['1wk','15d','1mo','2mo','3mo','6mo','9mo','ytd','1y'];
+    read('1y').then(async bars => {
+      if (signal.aborted) return;
+      
+      if (signal.aborted) return;
+      const windows: Partial<Record<ChartRange, HistoryPoint[]>> = {};
+      const now = Date.now();
+      for (const range of daily) {
+        const cutoff = startDate(range, now);
+        windows[range] = bars.filter(bar => bar.date >= cutoff);
       }
-      setSeriesMap(prev => ({
-        ...prev,
-        '1d':  oneDay.series    || [],
-        '1wk': oneWeek.series   || [],
-        '15d': fifteenDay.series || [],
-        '1mo': oneMo.series     || [],
-        '2mo': twoMo.series     || [],
-        '3mo': threeMo.series   || [],
-        '6mo': sixMo.series     || [],
-        '9mo': nineMo.series    || [],
-        'ytd': ytdData.series   || [],
-      }));
-    }).catch(() => {
-      if (!cancelled) setHistoryError('Historical price data is temporarily unavailable.');
-    }).finally(() => {
-      if (!cancelled) setHistoryLoading(false);
+      if (!bars.length) setHistoryError('Daily history unavailable.');
+      setSeriesMap(prev => ({...prev, ...windows}));
+      setHistoryLoading(false);
     });
-
-    const lazyRanges: ChartRange[] = ['6mo', '1y', '3y', '5y', 'max'];
-    lazyRanges.forEach(range => {
-      fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=${range}`)
-        .then(r => r.json())
-        .then(data => {
-          if (cancelled) return;
-          if (data.success && data.series?.length > 0) {
-            setSeriesMap(prev => ({ ...prev, [range]: data.series }));
-          }
-        })
-        .catch(() => {});
-    });
-
-    return () => { cancelled = true; };
+    for (const range of ['1d','3y','5y','max'] as ChartRange[]) {
+      read(range).then(series => {
+        if (!signal.aborted) setSeriesMap(prev => ({...prev,[range]:series}));
+      });
+    }
+    return () => controller.abort();
   }, [selectedStockSymbol]);
-
-  useEffect(() => {
-    if (!selectedStockSymbol || seriesMap[chartRange] !== undefined) return;
-    fetch(`/api/stocks/history?symbol=${selectedStockSymbol}&range=${chartRange}`)
-      .then(r => r.json())
-      .then(data => {
-        if (data.success && data.series?.length > 0) {
-          setSeriesMap(prev => ({ ...prev, [chartRange]: data.series }));
-        }
-      })
-      .catch(() => {});
-  }, [chartRange, selectedStockSymbol]);
 
   // --- Announcements ---
   useEffect(() => {
@@ -2252,7 +2137,7 @@ export default function ScreenerSection({
     let cancelled = false;
     setAnnouncementsLoading(true);
     setAnnouncementsError(null);
-    fetch(`/api/stocks/announcements?symbol=${selectedStockSymbol}`)
+    fetch(`/api/stocks/announcements?symbol=${encodeURIComponent(selectedStockSymbol)}`)
       .then(res => res.json())
       .then(data => {
         if (cancelled) return;
@@ -2274,9 +2159,10 @@ export default function ScreenerSection({
       return;
     }
     let cancelled = false;
+    setFundamentals(null);
     setFundamentalsLoading(true);
     setFundamentalsError(null);
-    fetch(`/api/stocks/fundamentals?symbol=${selectedStockSymbol}`)
+    fetch(`/api/stocks/fundamentals?symbol=${encodeURIComponent(selectedStockSymbol)}`)
       .then(res => res.json())
       .then(data => {
         if (cancelled) return;
@@ -2302,31 +2188,7 @@ export default function ScreenerSection({
   // Yahoo's chart/history endpoint lags by ~1 day: history might end at 23 Jun
   // while the quote API already has 24 Jun's close. We detect this and inject
   // the quote close into the series so the chart and table both show the right date.
-  const mergedSeriesMap = useMemo(() => {
-    if (!quote || !quote.success || !quote.ltp) return seriesMap;
-    const quoteDate: string = quote.quoteDate || '';
-    if (!quoteDate) return seriesMap;
-
-    const result: Partial<Record<ChartRange, HistoryPoint[]>> = { ...seriesMap };
-
-    (['1d', '1mo', '3mo', '6mo', '1y', 'ytd'] as ChartRange[]).forEach(range => {
-      const series = seriesMap[range];
-      if (!series || series.length === 0) return;
-      const lastDate = series[series.length - 1].date;
-      // Only inject if quote date is strictly newer than last history point
-      if (quoteDate <= lastDate) return;
-      const prevPrice = series[series.length - 1].price;
-      const pctChange = prevPrice
-        ? Number((((quote.ltp - prevPrice) / prevPrice) * 100).toFixed(2))
-        : 0;
-      result[range] = [
-        ...series,
-        { date: quoteDate, price: Number(quote.ltp.toFixed(2)), pctChange },
-      ];
-    });
-
-    return result;
-  }, [seriesMap, quote]);
+  const mergedSeriesMap = seriesMap;
 
   const history1M = mergedSeriesMap['1mo'] || [];
   const history3M = mergedSeriesMap['3mo'] || [];
@@ -2631,7 +2493,7 @@ export default function ScreenerSection({
           {quote && !quote.success && (
             <div className="bg-[var(--color-brick-soft)] border border-[var(--color-brick)]/30 text-[var(--color-brick)] rounded-xl p-3 text-[13px] font-semibold flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{quote.error} This usually means the live feed rate-limited the request — refresh in a moment.</span>
+              <span>{'error' in quote ? quote.error : 'Quote unavailable.'} Please retry in a moment.</span>
             </div>
           )}
 

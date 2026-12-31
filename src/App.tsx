@@ -44,188 +44,73 @@ import ScreenerSection from './components/ScreenerSection';
 import AlertsStream from './components/AlertsStream';
 import WatchlistCard from './components/WatchlistCard';
 
-// ---------------------------------------------------------------------------
-// Last-known-quote cache (localStorage) — purely cosmetic, never a source of
-// truth for price decisions. Keyed per symbol so it survives watchlist edits,
-// tab switches, and full page reloads. Only successful quotes are cached;
-// a failed/unavailable result is never written here, so a stale bad state
-// can't get "stuck" and keep re-displaying itself.
-// ---------------------------------------------------------------------------
-const QUOTE_CACHE_KEY = 'vault:lastKnownQuotes:v1';
-
-function readQuoteCache(): Record<string, any> {
-  try {
-    const raw = localStorage.getItem(QUOTE_CACHE_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {}; // corrupted/blocked storage — just skip the cache, don't crash
-  }
-}
-
-function writeQuoteCache(cache: Record<string, any>) {
-  try {
-    localStorage.setItem(QUOTE_CACHE_KEY, JSON.stringify(cache));
-  } catch {
-    /* storage full or unavailable (private browsing, etc) — non-fatal */
-  }
-}
-
-// Streams watchlist quotes over Server-Sent Events instead of one big (or
-// even chunked) JSON request. Each symbol's card updates the instant that
-// SYMBOL's own data is ready — no card is ever blocked waiting on any other
-// symbol, slow or not. See /api/stocks/quote-stream in server.ts.
-//
-// FIX: this used to start every symbol at `undefined` on every mount (page
-// reload, switching away from and back to the Watchlist tab, etc), so even
-// a symbol whose price hadn't changed at all showed a bare spinner for
-// several seconds until its SSE chunk came back around — indistinguishable,
-// visually, from a real slow-loading or failing symbol. Now the hook seeds
-// its initial state from the last-known-quote cache: a card that has a
-// recent real price shows THAT immediately (clearly a live price, not a
-// placeholder), then gets silently replaced the instant the fresh SSE value
-// for that symbol arrives. A symbol with no cache entry yet (first time
-// it's ever been tracked) still shows the normal Loading state — nothing
-// about the failure/"unavailable" handling below changes.
+// Stream each cycle independently. Retry only unresolved symbols via HTTP.
 function useBatchedWatchlistQuotes(watchlist: string[]) {
-  const [quotes, setQuotes] = React.useState<Record<string, any>>(() => {
-    const cache = readQuoteCache();
-    const seeded: Record<string, any> = {};
-    for (const symbol of watchlist) {
-      if (cache[symbol]) seeded[symbol] = cache[symbol];
-    }
-    return seeded;
-  });
+  const [quotes, setQuotes] = React.useState<Record<string, any>>({});
+  const key = watchlist.join(',');
   React.useEffect(() => {
-    if (watchlist.length === 0) { setQuotes({}); return; }
-    // Re-seed from cache for any symbol newly added to the watchlist (e.g.
-    // a stock added in this session, or a page reload) that isn't in state
-    // yet — this effect body always runs before the SSE connection opens.
-    setQuotes(prev => {
-      const cache = readQuoteCache();
-      let changed = false;
-      const next = { ...prev };
-      for (const symbol of watchlist) {
-        if (!(symbol in next) && cache[symbol]) {
-          next[symbol] = cache[symbol];
-          changed = true;
-        }
+    setQuotes({});
+    if (!key) return;
+    const symbols = key.split(',');
+    let stopped = false;
+    let stream: EventSource | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    const run = () => {
+      const pending = new Set(symbols);
+      let ended = false;
+      function accept(symbol: string, quote: any) {
+        if (stopped || !pending.has(symbol) || quote?.symbol !== symbol || !quote.success) return;
+        pending.delete(symbol);
+        setQuotes(old => ({ ...old, [symbol]:quote }));
       }
-      return changed ? next : prev;
-    });
-    let cancelled = false;
-    let es: EventSource | null = null;
-    let quickRetryTimeout: ReturnType<typeof setTimeout> | null = null;
-
-    // FIX: this used to convert ANY symbol that hadn't reported in by the
-    // time a stream ended (cleanly via "done", or dropped via onerror)
-    // straight into an explicit `success: false` — on a big watchlist, one
-    // stream cycle ending while a handful of genuinely-slow symbols were
-    // still mid-retry server-side (see STRAGGLER_DEADLINE_MS in server.ts)
-    // meant those cards flashed "unavailable" even though the server was
-    // still actively working on them and likely to succeed moments later.
-    // Now: a symbol only gets marked failed after several CONSECUTIVE
-    // cycles in a row have ended without it reporting in — one slow/blipped
-    // cycle just leaves the card quietly spinning for another round instead
-    // of announcing a failure it hasn't actually earned yet.
-    const MISSES_BEFORE_FAILED = 3;
-    const missCounts = new Map<string, number>();
-
-    const handleCycleEnd = (droppedEarly: boolean) => {
-      if (cancelled) return;
-      setQuotes(prev => {
-        const next = { ...prev };
-        let changed = false;
-        for (const symbol of watchlist) {
-          if (symbol in next) {
-            missCounts.delete(symbol); // it resolved (success or failure) this cycle — reset
-            continue;
-          }
-          const misses = (missCounts.get(symbol) ?? 0) + 1;
-          missCounts.set(symbol, misses);
-          if (misses >= MISSES_BEFORE_FAILED) {
-            next[symbol] = { symbol, success: false, error: 'Live price unavailable right now.' };
-            changed = true;
-          }
-          // else: leave it absent from `quotes` — WatchlistCard keeps showing
-          // "Loading…" and the next cycle gets another shot at it.
+      async function finish() {
+        if (ended || stopped) return;
+        ended = true;
+        stream?.close();
+        clearTimeout(timer);
+        const missing = [...pending];
+        for (let i = 0; i < missing.length && !stopped; i += 25) {
+          const batch = missing.slice(i,i+25);
+          try {
+            const res = await fetch('/api/stocks/quote?symbols='+encodeURIComponent(batch.join(',')), {
+              signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])
+            });
+            if (res.ok) {
+              const data = await res.json();
+              for (const sym of batch) accept(sym,data.quotes?.[sym]);
+            }
+          } catch { /* show unresolved symbols below */ }
+          if (stopped) return;
+          const failures = batch.filter(sym=>pending.has(sym));
+          if (failures.length) setQuotes(old => {
+            const next = {...old};
+            for (const symbol of failures) next[symbol] = {symbol,success:false,error:'Quote unavailable. Retrying automatically.'};
+            return next;
+          });
         }
-        return changed ? next : prev;
-      });
-      // A dropped-early connection (network blip, server restart) is worth
-      // retrying sooner than the normal 60s cadence — the whole point is to
-      // keep symbols quietly trying rather than sitting idle until the next
-      // scheduled cycle.
-      if (droppedEarly && !cancelled) {
-        quickRetryTimeout = setTimeout(connect, 2000);
+        if (!stopped) timer = setTimeout(run,60000);
       }
+      timer = setTimeout(finish,45000);
+      try {
+        stream = new EventSource('/api/stocks/quote-stream?symbols='+encodeURIComponent(key));
+        stream.onmessage = event => {
+          if (ended || stopped) return;
+          try {
+            const {symbol,quote} = JSON.parse(event.data);
+            accept(symbol,quote);
+          } catch { /* HTTP retry covers malformed events */ }
+        };
+        stream.addEventListener('done',finish);
+        stream.onerror = finish;
+      } catch { void finish(); }
     };
-
-    const connect = () => {
-      if (cancelled) return;
-      if (quickRetryTimeout) { clearTimeout(quickRetryTimeout); quickRetryTimeout = null; }
-      es?.close(); // in case the previous cycle's stream is somehow still open
-      // FIX: this was the actual root cause of "only the first N symbols
-      // ever load, every time" — NOT a timeout, retry, or scheduler issue
-      // (all real, but downstream of this). watchlist.join(',') was spliced
-      // straight into the URL with no encoding. Any symbol containing a
-      // literal "&" — e.g. J&KBANK (Jammu & Kashmir Bank, a completely
-      // normal NSE ticker) — breaks the query string: the browser sends
-      // "...symbols=...,J&KBANK,..." which the server's query parser reads
-      // as symbols="...,J" (truncated at the "&") plus a bogus, ignored
-      // "KBANK=..." parameter. Every symbol positioned AFTER J&KBANK in the
-      // watchlist array never reaches the server as part of the request at
-      // all — not dropped by Yahoo/NSE, not timed out, just never sent.
-      // That's why the cutoff was stable across every reconnect: it's
-      // determined by J&KBANK's fixed position in the list, not by load or
-      // timing. (The "[quote] J Yahoo fetch failed — 404" lines in the
-      // server logs are the server faithfully trying to fetch a quote for
-      // a literal ticker called "J", which of course doesn't exist — a
-      // symptom of this bug, not a separate one.)
-      // Fix: encode each symbol before joining, matching the pattern
-      // already used correctly for /api/news/watchlist below.
-      const encodedSymbols = watchlist.map(s => encodeURIComponent(s)).join(',');
-      es = new EventSource(`/api/stocks/quote-stream?symbols=${encodedSymbols}`);
-      es.onmessage = (e) => {
-        if (cancelled) return;
-        try {
-          const { symbol, quote } = JSON.parse(e.data);
-          // Merge one symbol in at a time — this is what makes each card
-          // pop in independently instead of waiting for a batch/group.
-          setQuotes(prev => ({ ...prev, [symbol]: quote }));
-          // Cache only real successes — a transient failure should never
-          // overwrite (or masquerade as) a previously-known good price.
-          if (quote?.success) {
-            const cache = readQuoteCache();
-            cache[symbol] = quote;
-            writeQuoteCache(cache);
-          }
-        } catch { /* ignore malformed event */ }
-      };
-      es.addEventListener('done', () => {
-        es?.close();
-        handleCycleEnd(false);
-      });
-      es.onerror = () => {
-        // Connection dropped before "done" (network blip, server restart,
-        // etc). Close and reconnect quickly rather than waiting out the
-        // full 60s cadence — see handleCycleEnd above.
-        es?.close();
-        handleCycleEnd(true);
-      };
-    };
-
-    connect();
-    // Reconnect on the same 60s cadence the old polling approach used.
-    const interval = setInterval(connect, 60000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-      if (quickRetryTimeout) clearTimeout(quickRetryTimeout);
-      es?.close();
-    };
-  }, [watchlist.join(',')]);
+    run();
+    return () => { stopped=true; clearTimeout(timer); stream?.close(); controller.abort(); };
+  }, [key]);
   return quotes;
 }
+
 import VaultFooter from './components/VaultFooter';
 import DisclaimerBanner from './components/DisclaimerBanner';
 import PrivacyPolicy from './components/PrivacyPolicy';
@@ -524,7 +409,7 @@ async function fetchFeedViaProxy(feedUrl: string, source: string): Promise<NewsI
   // Proxy 1: rss2json.com (JSON response, very clean)
   try {
     const r = await fetch(
-      `https://api.rss2json.com/v1/api.json?rss_url=${encoded}&count=25`,
+      `https://api.rss2json.com/v1/api.json?rss_url=${encoded}`,
       { signal: AbortSignal.timeout(8000) }
     );
     if (r.ok) {
@@ -584,6 +469,13 @@ async function fetchFeedViaProxy(feedUrl: string, source: string): Promise<NewsI
 }
 
 async function fetchAllNSENews(): Promise<NewsItem[]> {
+  try {
+    const response = await fetch('/api/news/top', { signal: AbortSignal.timeout(12500) });
+    if (response.ok) {
+      const { news } = await response.json();
+      if (Array.isArray(news) && news.length) return news;
+    }
+  } catch { /* browser fallback */ }
   const results = await Promise.allSettled(
     RSS_FEEDS.map(({ url, source }) => fetchFeedViaProxy(url, source))
   );
@@ -956,7 +848,7 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
 
     let cancelled = false;
     const syms = watchlist.map(s =>
-      s.replace(/\.(NS|BO|BSE|NSE)$/i, '').replace(/[-].*$/, '').toUpperCase()
+      s.replace(/\.(NS|BO|BSE|NSE)$/i, '').toUpperCase()
     );
 
     // Single request to OUR OWN backend instead of fanning out ~70+ requests
@@ -966,36 +858,34 @@ function WatchlistNews({ watchlist }: { watchlist: string[] }) {
     // server already has this exact data via /api/news/watchlist, fetched
     // server-to-server (no CORS issue at all), with the same per-symbol
     // relevance filtering and already cached for 5 minutes.
-    setTotal(1);
-
-    const namesParam = syms.map(sym => (getSearchTerms(sym)[1] || sym)).join(',');
-
-    fetch(`/api/news/watchlist?symbols=${encodeURIComponent(syms.join(','))}&names=${encodeURIComponent(namesParam)}`)
-      .then(r => r.json())
-      .then((data: { articles?: Array<{ title: string; url: string; source: string; time: string; imageUrl: string | null; summary: string | null; symbol: string }> }) => {
+    const controller = new AbortController();
+    const batches = Array.from({length: Math.ceil(syms.length/10)}, (_,i)=>syms.slice(i*10,i*10+10));
+    setTotal(batches.length);
+    void (async () => {
+      const seen = new Set<string>();
+      const articles: WatchlistNewsItem[] = [];
+      for (const batch of batches) {
         if (cancelled) return;
-        const incoming: WatchlistNewsItem[] = (data.articles || []).map(a => ({
-          title: a.title,
-          url: a.url,
-          source: a.source,
-          time: a.time,
-          publishedAt: null, // server doesn't return epoch ms; already sorted by recency
-          imageUrl: a.imageUrl,
-          summary: a.summary,
-          symbol: a.symbol,
-        }));
-        setArticles(incoming);
-        setFinished(1);
-        setDone(true);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setFinished(1);
-          setDone(true);
-        }
-      });
-
-    return () => { cancelled = true; };
+        const params = new URLSearchParams({symbols:batch.join(','), names:batch.map(sym =>
+          (getSearchTerms(sym)[1] || sym).replaceAll(',', ' ')).join(',')});
+        try {
+          const r = await fetch('/api/news/watchlist?' + params, {signal:controller.signal});
+          if (r.ok) {
+            const data = await r.json();
+            if (cancelled) return;
+            for (const item of data.articles || []) {
+              if (!/^https?:\/\//i.test(item.url) || seen.has(item.url)) continue;
+              seen.add(item.url);
+              articles.push({...item,publishedAt:item.publishedAt ?? null});
+            }
+            setArticles([...articles]);
+          }
+        } catch { /* continue through independent batches */ }
+        if (!cancelled) setFinished(n=>n+1);
+      }
+      if (!cancelled) setDone(true);
+    })();
+    return () => { cancelled = true; controller.abort(); };
   }, [watchlist.join(','), retryKey]);
 
   if (watchlist.length === 0) return null;
@@ -1391,7 +1281,8 @@ export default function App() {
         setWatchlist(Array.from(new Set(items)));
       },
       (error) => {
-        console.error('Watchlist sync error:', error);
+        setWatchlist([]);
+        setPushNotification('Watchlist sync failed. Check sign-in and Firestore permissions.');
       }
     );
     return () => unsubscribe();
@@ -1420,7 +1311,7 @@ export default function App() {
       setTimeout(() => setPushNotification(null), 3000);
     } catch (err) {
       console.error('Watchlist Toggle Error:', err);
-      handleFirestoreError(err, OperationType.WRITE, docPath);
+      setPushNotification('Watchlist change failed. Please retry.');
     }
   };
 
