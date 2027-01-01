@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { auth, db } from '../firebase';
+import { auth } from '../firebaseAuth';
 import {
   signInWithPopup,
   GoogleAuthProvider,
@@ -11,7 +11,6 @@ import {
   signOut,
   reload,
 } from 'firebase/auth';
-import { doc, setDoc } from 'firebase/firestore';
 import { Loader2, Mail, Lock, User, Eye, EyeOff, ArrowLeft, CheckCircle, RefreshCw } from 'lucide-react';
 
 interface AuthCardProps {
@@ -22,6 +21,8 @@ type AuthMode = 'choose' | 'email-signin' | 'email-signup' | 'verify-pending' | 
 
 async function saveUserToFirestore(user: any) {
   try {
+    const { db, doc, setDoc } = await import('../firestoreClient');
+    if (auth.currentUser?.uid !== user.uid) return;
     await setDoc(doc(db, 'users', user.uid), {
       uid: user.uid,
       email: user.email,
