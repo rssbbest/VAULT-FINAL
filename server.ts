@@ -4571,7 +4571,7 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
     // SOURCE 1: NSE live universe
     try {
       const rows = await Promise.race([fetchNseUniverse(),new Promise<never>((_,reject) =>
-        setTimeout(()=>reject(new Error('NSE snapshot deadline')),5000))]);
+        setTimeout(()=>reject(new Error('NSE snapshot deadline')),12000))]);
       const stocks = normalizeScanRows(rows);
       if (stocks.length >= 10) {
         // Rank by pct rather than filtering on sign first. On a flat/closed
@@ -4639,72 +4639,40 @@ app.get('/api/market/scan', async (_req,res) => {
   } finally { clearTimeout(timer); }
 });
 
+// Derive response data identically in HTTP handlers and background warming.
+function snapshotMeta(snap: MarketSnapshot) {
+  return {source:snap.source,universe:snap.universe,count:snap.count,fetchedAt:snap.fetchedAt};
+}
+function marketMoverResult(snap: MarketSnapshot) {
+  return {gainers:snap.gainers.slice(0,15),losers:snap.losers.slice(0,15),
+    success:snap.stocks.length>0,...snapshotMeta(snap)};
+}
+function marketActiveResult(snap: MarketSnapshot) {
+  const unique = [...new Map(snap.stocks.map(s=>[s.symbol,s])).values()];
+  const byVolume=unique.filter(s=>Number.isFinite(s.volume)&&s.volume>0).sort((a,b)=>b.volume-a.volume).slice(0,15);
+  // Only actual provider-reported turnover, never LTP multiplied by volume.
+  const byValue=unique.filter(s=>Number.isFinite(s.value)&&s.value>0).sort((a,b)=>b.value-a.value).slice(0,15);
+  return {byVolume,byValue,success:byVolume.length>0||byValue.length>0,...snapshotMeta(snap)};
+}
 // Top Gainers & Losers
-app.get('/api/market/movers', async (_req, res) => {
-  const TTL = 3 * 60 * 1000;
-  const stale = cacheGetStale<any>('market-movers', TTL, async () => {
-    const snap = await getMarketSnapshot();
-    const result = { gainers: snap.gainers.slice(0, 15), losers: snap.losers.slice(0, 15), success: snap.gainers.length > 0 || snap.losers.length > 0, source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt };
-    if (result.success) cacheSet('market-movers', result);
-  });
-  if (stale) return res.json(stale);
-  const cached = cacheGetWithDateBust<any>('market-movers', TTL);
-  if (cached) return res.json(cached);
+app.get('/api/market/movers', async (_req,res) => {
+  const cached = cacheGetWithDateBust<any>('market-movers',3*60*1000);
+  if(cached) return res.json(cached);
   try {
-    const snap = await getMarketSnapshot();
-    const result = {
-      gainers: snap.gainers.slice(0, 15),
-      losers:  snap.losers.slice(0, 15),
-      success: snap.gainers.length > 0 || snap.losers.length > 0,
-      source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt,
-    };
-    if (result.success) cacheSet('market-movers', result);
+    const result=marketMoverResult(await getMarketSnapshot());
+    if(result.success) cacheSet('market-movers',result);
     res.json(result);
-  } catch (e: any) {
-    console.error('[market/movers] fatal:', e.message);
-    res.json({ gainers: [], losers: [], success: false });
-  }
+  } catch {res.json({gainers:[],losers:[],success:false});}
 });
-
 // Most Active by Volume & Value
-app.get('/api/market/most-active', async (_req, res) => {
-  const TTL = 3 * 60 * 1000;
-  const cached = cacheGetWithDateBust<any>('market-most-active', TTL);
-  if (cached) return res.json(cached);
+app.get('/api/market/most-active', async (_req,res) => {
+  const cached=cacheGetWithDateBust<any>('market-most-active',3*60*1000);
+  if(cached) return res.json(cached);
   try {
-    const snap = await getMarketSnapshot();
-    // Merge active + stocks universe for best coverage, deduplicate by symbol
-    const mergedMap = new Map<string, any>();
-    for (const s of [...snap.stocks, ...snap.active]) {
-      const existing = mergedMap.get(s.symbol);
-      // Prefer the entry with more data (volume or value populated)
-      if (!existing || (s.volume != null && existing.volume == null) || (s.value != null && existing.value == null)) {
-        mergedMap.set(s.symbol, s);
-      }
-    }
-    const merged = Array.from(mergedMap.values());
-
-    // For stocks that have volume but no pre-computed value, compute it
-    const withValue = merged; // Report actual traded value only; LTP × volume is not turnover.
-
-    const byVolume = withValue
-      .filter(s => s.volume != null && s.volume > 0)
-      .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
-      .slice(0, 15);
-
-    const byValue = withValue
-      .filter(s => s.value != null && s.value > 0)
-      .sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
-      .slice(0, 15);
-
-    const success = byVolume.length > 0 || byValue.length > 0;
-    const result = { byVolume, byValue, success, source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt };
-    if (success) cacheSet('market-most-active', result);
+    const result=marketActiveResult(await getMarketSnapshot());
+    if(result.success) cacheSet('market-most-active',result);
     res.json(result);
-  } catch (e: any) {
-    console.error('[market/most-active] fatal:', e.message);
-    res.json({ byVolume: [], byValue: [], success: false });
-  }
+  } catch {res.json({byVolume:[],byValue:[],success:false});}
 });
 
 // 52-Week Highs & Lows
@@ -5694,8 +5662,8 @@ app.get('/api/market/insider-trading', async (_req, res) => {
 // Also called by startServer() so the very first page load finds warm caches.
 async function warmMarketCaches(): Promise<void> {
   const WARM_KEYS = [
-    { key: 'market-movers',          fn: async () => { const snap = await getMarketSnapshot(); if (snap.gainers.length || snap.losers.length) cacheSet('market-movers', { gainers: snap.gainers.slice(0, 15), losers: snap.losers.slice(0, 15), success: true, source: snap.source }); } },
-    { key: 'market-most-active',     fn: async () => { const snap = await getMarketSnapshot(); const byVolume = [...snap.active, ...snap.stocks].sort((a: any, b: any) => (b.volume ?? 0) - (a.volume ?? 0)); const seen = new Set<string>(); const dedupVol: any[] = []; for (const s of byVolume) { if (!seen.has(s.symbol)) { seen.add(s.symbol); dedupVol.push(s); } } const byValue = [...snap.active, ...snap.stocks].sort((a: any, b: any) => (b.value ?? 0) - (a.value ?? 0)); const seen2 = new Set<string>(); const dedupVal: any[] = []; for (const s of byValue) { if (!seen2.has(s.symbol)) { seen2.add(s.symbol); dedupVal.push(s); } } const success = dedupVol.length > 0 || dedupVal.length > 0; if (success) cacheSet('market-most-active', { byVolume: dedupVol.slice(0, 10), byValue: dedupVal.slice(0, 10), success: true }); } },
+    { key: 'market-movers', fn: async () => { const result=marketMoverResult(await getMarketSnapshot()); if(result.success) cacheSet('market-movers',result); } },
+    { key: 'market-most-active', fn: async () => { const result=marketActiveResult(await getMarketSnapshot()); if(result.success) cacheSet('market-most-active',result); } },
     { key: 'market-sectors',         fn: async () => { const data: any = await fetchNsePath('/api/allIndices'); const all: any[] = data?.data || []; if (all.length > 0) { const SECTOR_ALLOWLIST = new Set(['NIFTY BANK', 'NIFTY IT', 'NIFTY AUTO', 'NIFTY PHARMA', 'NIFTY FMCG', 'NIFTY METAL', 'NIFTY REALTY', 'NIFTY ENERGY', 'NIFTY INFRA', 'NIFTY MEDIA', 'NIFTY PSU BANK', 'NIFTY FINANCIAL SERVICES', 'NIFTY CONSUMER DURABLES', 'NIFTY OIL & GAS', 'NIFTY HEALTHCARE INDEX', 'NIFTY COMMODITIES', 'NIFTY MNC', 'NIFTY INDIA CONSUMPTION']); const sectors = all.filter((x: any) => x.index && SECTOR_ALLOWLIST.has(x.index)).map((x: any) => ({ name: x.index.replace('NIFTY ', '').replace(' INDEX', ''), value: x.last, pct: x.percentChange, advances: x.advances != null ? Number(x.advances) : undefined, declines: x.declines != null ? Number(x.declines) : undefined })).sort((a: any, b: any) => b.pct - a.pct); cacheSet('market-sectors', { sectors, success: true, source: 'nse-live' }); } } },
   ];
   await Promise.allSettled(WARM_KEYS.map(({ fn }) => fn().catch(() => {/* silent */})));
