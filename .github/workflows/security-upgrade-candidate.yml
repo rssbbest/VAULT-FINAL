@@ -1,0 +1,26 @@
+name: Security upgrade candidate
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  verify-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.18.0
+      - name: Resolve targeted dependency upgrades
+        run: |
+          npm install firebase@13.5.1 nodemailer@11.4.1 express@4 --save-exact --package-lock-only --ignore-scripts
+          npm audit fix --package-lock-only --ignore-scripts || true
+          npm audit --json > audit-candidate.json || true
+          node -e 'const a=require("./audit-candidate.json"); if(a.error) throw Error(JSON.stringify(a.error)); console.log("Candidate audit",JSON.stringify(a.metadata?.vulnerabilities)); for(const [k,v] of Object.entries(a.vulnerabilities||{})) console.log(k,JSON.stringify({severity:v.severity,range:v.range,fixAvailable:v.fixAvailable}));'
+          git diff --stat
+          git diff -- package.json package-lock.json
+      - run: npm ci --include=dev
+      - run: node market.test.mjs
+      - run: npm run build
+      - run: node api.test.mjs
+      - run: npm run lint
