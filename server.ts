@@ -371,10 +371,12 @@ const emailConfig = {
   to: process.env.CONTACT_EMAIL || 'vault.financials@gmail.com',
 };
 
-let transporter: nodemailer.Transporter | null = null;
+let transporter: ReturnType<typeof nodemailer.createTransport> | null = null;
 if (emailConfig.user && emailConfig.pass) {
   transporter = nodemailer.createTransport({
     service: emailConfig.service,
+    disableFileAccess: true,
+    disableUrlAccess: true,
     auth: { user: emailConfig.user, pass: emailConfig.pass },
   });
 } else {
