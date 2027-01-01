@@ -1,6 +1,7 @@
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
+import {BoundedCache,providerQueueHasRoom} from './src/utils/resourceLimits';
 import { parseQuoteSymbols,quoteReturnBounds,quotePeriodReturns } from './src/utils/quotePeriodReturns';
 import { normalizeNseFlows, normalizeTrendlyneFlows, parseCrore as parseFinancialNumber } from './src/utils/institutionalFlows';
 import express from 'express';
@@ -15,7 +16,10 @@ const FINNHUB_API_KEY = process.env.FINNHUB_API_KEY || '';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-app.get('/api/health', (_req, res) => { res.json({ ok: true }); });
+app.get('/api/health', (_req, res) => {
+  const commit=process.env.RENDER_GIT_COMMIT;
+  res.json({ok:true,release:typeof commit==='string' && /^[a-f0-9]{40}$/i.test(commit)?commit.slice(0,12):null});
+});
 app.use('/api', (req, res, next) => {
   if (Object.values(req.query).some(value => typeof value !== 'string')) {
     res.status(400).json({error:'Expected scalar parameters'}); return;
@@ -149,6 +153,9 @@ function pumpExternalQueue() {
 }
 function scheduleExternalApiCall<T>(task: () => Promise<T>, priority: ApiPriority = 'low'): Promise<T> {
   return new Promise((resolve,reject) => {
+    if(!providerQueueHasRoom(priority,externalApiQueueHigh.length,externalApiQueueLow.length)) {
+      reject(new Error('Upstream request queue is busy; retry later.'));return;
+    }
     const queue = priority === 'high' ? externalApiQueueHigh : externalApiQueueLow;
     queue.push(() => {
       Promise.resolve().then(task).then(resolve,reject).finally(() => {
@@ -165,7 +172,7 @@ interface CacheEntry<T> {
   fetchedAt: number;
   dateIST?: string; // set for market-data keys so we can invalidate across calendar days
 }
-const memCache = new Map<string, CacheEntry<any>>();
+const memCache = new BoundedCache<CacheEntry<any>>(1200,24*1024*1024,4*1024*1024);
 
 function cacheGet<T>(key: string, ttlMs: number): T | null {
   const entry = memCache.get(key);
@@ -227,7 +234,7 @@ function cacheGetStale<T>(key: string, ttlMs: number, revalidateFn: () => Promis
   if (age > ttlMs && !revalidating.has(key)) {
     // Stale but present — serve it and revalidate in background
     revalidating.add(key);
-    revalidateFn().finally(() => revalidating.delete(key));
+    Promise.resolve().then(revalidateFn).catch(() => { /* retain previously dated cache on upstream failure */ }).finally(() => revalidating.delete(key));
   }
   return entry.data as T; // always return what we have
 }
