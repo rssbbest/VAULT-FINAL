@@ -2037,7 +2037,8 @@ export default function ScreenerSection({
   const [loadingQuote, setLoadingQuote] = useState(false);
 
   const [chartRange, setChartRange] = useState<ChartRange>('1mo');
-  const [seriesMap, setSeriesMap] = useState<Partial<Record<ChartRange, HistoryPoint[]>>>({});
+  const [historyState, setHistoryState] = useState<{symbol: string | null; series: Partial<Record<ChartRange, HistoryPoint[]>>}>({symbol:null,series:{}});
+  const seriesMap = historyState.symbol === selectedStockSymbol ? historyState.series : {};
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
@@ -2051,86 +2052,102 @@ export default function ScreenerSection({
   const [fundamentalsSource, setFundamentalsSource] = useState<string | null>(null);
   const [fundamentalsNote, setFundamentalsNote] = useState<string | null>(null);
 
-  // --- Live ticker search ---
+  // Search is debounced and cancellable. Slow older responses cannot replace newer results.
   useEffect(() => {
-    if (!searchQuery.trim()) {
-      setSearchResults([]);
-      setSearchError(null);
-      return;
-    }
+    const query = searchQuery.trim();
+    setSearchResults([]);
+    setSearchError(null);
+    if (!query) { setSearching(false); return; }
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setSearching(true);
     const delayDebounce = setTimeout(async () => {
-      setSearching(true);
-      setSearchError(null);
       try {
-        const res = await fetch(`/api/stocks/search?q=${encodeURIComponent(searchQuery)}`);
+        const res = await fetch('/api/stocks/search?q='+encodeURIComponent(query), {signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])});
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Search failed');
-        setSearchResults(data.quotes || []);
-      } catch (err: any) {
-        setSearchResults([]);
-        setSearchError('Search is temporarily unavailable.');
+        if (!signal.aborted) setSearchResults(Array.isArray(data.quotes) ? data.quotes : []);
+      } catch {
+        if (!signal.aborted) setSearchError('Search is temporarily unavailable.');
       } finally {
-        setSearching(false);
+        if (!signal.aborted) setSearching(false);
       }
     }, 300);
-    return () => clearTimeout(delayDebounce);
+    return () => { clearTimeout(delayDebounce); controller.abort(); };
   }, [searchQuery]);
 
   // --- Live quote (polls every 30s during market hours) ---
   useEffect(() => {
     if (!selectedStockSymbol) { setQuote(null); return; }
     let cancelled = false;
+    const controller = new AbortController();
     setQuote(null);
     setLoadingQuote(true);
     const fetchQuote = () => {
-      fetch(`/api/stocks/quote?symbols=${encodeURIComponent(selectedStockSymbol)}`)
+      fetch(`/api/stocks/quote?symbols=${encodeURIComponent(selectedStockSymbol)}`, {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(25000)])})
         .then(res => res.json())
         .then(data => { if (!cancelled) { setQuote(data.quotes?.[selectedStockSymbol] || null); setLoadingQuote(false); } })
         .catch(() => { if (!cancelled) { setQuote({ symbol: selectedStockSymbol, success: false, error: 'Live price unavailable right now.' }); setLoadingQuote(false); } });
     };
     fetchQuote();
     const interval = setInterval(fetchQuote, 30000); // poll every 30s
-    return () => { cancelled = true; clearInterval(interval); };
+    return () => { cancelled = true; clearInterval(interval); controller.abort(); };
   }, [selectedStockSymbol]);
 
-  // --- Historical data ---
+  // Fetch daily input once for technicals and all short ranges; load long/intraday
+  // histories only when selected. The symbol key prevents old candles flashing
+  // below another ticker during a rapid change.
   useEffect(() => {
-    setSeriesMap({});
+    const symbol = selectedStockSymbol;
+    setHistoryState({symbol,series:{}});
     setHistoryError(null);
-    setHistoryLoading(!!selectedStockSymbol);
-    if (!selectedStockSymbol) return;
+    setHistoryLoading(!!symbol);
+    if (!symbol) return;
     const controller = new AbortController();
     const signal = controller.signal;
-    async function read(range: ChartRange): Promise<HistoryPoint[]> {
+    (async () => {
+      let bars: HistoryPoint[] = [];
       try {
-        const r = await fetch(`/api/stocks/history?symbol=${encodeURIComponent(selectedStockSymbol!)}&range=${range}`, {signal});
-        if (!r.ok) return [];
-        const data = await r.json();
-        return data.success && Array.isArray(data.series) ? data.series : [];
-      } catch { return []; }
-    }
-    const daily: ChartRange[] = ['1wk','15d','1mo','2mo','3mo','6mo','9mo','ytd','1y'];
-    read('1y').then(async bars => {
+        const r = await fetch('/api/stocks/history?symbol='+encodeURIComponent(symbol)+'&range=1y',
+          {signal:AbortSignal.any([signal,AbortSignal.timeout(30000)])});
+        if (r.ok) {
+          const data = await r.json();
+          if (data.success && Array.isArray(data.series)) bars = data.series;
+        }
+      } catch { /* report unavailable below */ }
       if (signal.aborted) return;
-      
-      if (signal.aborted) return;
+      const daily: ChartRange[] = ['1wk','15d','1mo','2mo','3mo','6mo','9mo','ytd','1y'];
       const windows: Partial<Record<ChartRange, HistoryPoint[]>> = {};
       const now = Date.now();
-      for (const range of daily) {
-        const cutoff = startDate(range, now);
-        windows[range] = bars.filter(bar => bar.date >= cutoff);
-      }
+      for (const range of daily) windows[range] = bars.filter(bar => bar.date >= startDate(range,now));
       if (!bars.length) setHistoryError('Daily history unavailable.');
-      setSeriesMap(prev => ({...prev, ...windows}));
+      setHistoryState(prev => prev.symbol === symbol ? {...prev,series:{...prev.series,...windows}} : prev);
       setHistoryLoading(false);
-    });
-    for (const range of ['1d','3y','5y','max'] as ChartRange[]) {
-      read(range).then(series => {
-        if (!signal.aborted) setSeriesMap(prev => ({...prev,[range]:series}));
-      });
-    }
+    })();
     return () => controller.abort();
   }, [selectedStockSymbol]);
+
+  const selectedRangeSeries = seriesMap[chartRange];
+  useEffect(() => {
+    const symbol = selectedStockSymbol;
+    const range = chartRange;
+    if (!symbol || !(['1d','3y','5y','max'] as ChartRange[]).includes(range) || selectedRangeSeries !== undefined) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    (async () => {
+      let bars: HistoryPoint[] = [];
+      try {
+        const r = await fetch('/api/stocks/history?symbol='+encodeURIComponent(symbol)+'&range='+range,
+          {signal:AbortSignal.any([signal,AbortSignal.timeout(30000)])});
+        if (r.ok) {
+          const data = await r.json();
+          if (data.success && Array.isArray(data.series)) bars = data.series;
+        }
+      } catch { /* empty series is an explicit unavailable result */ }
+      if (!signal.aborted) setHistoryState(prev => prev.symbol === symbol ? {...prev,series:{...prev.series,[range]:bars}} : prev);
+    })();
+    return () => controller.abort();
+  }, [selectedStockSymbol, chartRange, selectedRangeSeries]);
 
   // --- Announcements ---
   useEffect(() => {
@@ -2514,8 +2531,8 @@ export default function ScreenerSection({
                   seriesMap={mergedSeriesMap}
                   liveRow={liveRow}
                   latestQuote={quote && quote.success ? { ltp: quote.ltp, prevClose: quote.prevClose, chgPct: quote.chgPct, volume: (quote as any).volume ?? null } : null}
-                  loading={historyLoading}
-                  error={historyError}
+                  loading={historyLoading && !(['1d','3y','5y','max'] as ChartRange[]).includes(chartRange)}
+                  error={(['1d','3y','5y','max'] as ChartRange[]).includes(chartRange) ? null : historyError}
                   chartRange={chartRange}
                   onRangeChange={setChartRange}
                 />

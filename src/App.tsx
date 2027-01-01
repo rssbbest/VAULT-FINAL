@@ -1,9 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import {
   auth,
-  db,
-  handleFirestoreError,
-  OperationType
+  db
 } from './firebase';
 import {
   onAuthStateChanged,
@@ -40,14 +38,14 @@ import {
 } from 'lucide-react';
 
 import AuthCard from './components/AuthCard';
-import ScreenerSection from './components/ScreenerSection';
-import AlertsStream from './components/AlertsStream';
-import WatchlistCard from './components/WatchlistCard';
+const ScreenerSection = lazy(() => import('./components/ScreenerSection'));
+const AlertsStream = lazy(() => import('./components/AlertsStream'));
+const WatchlistCard = lazy(() => import('./components/WatchlistCard'));
 
 // Stream each cycle independently. Retry only unresolved symbols via HTTP.
-function useBatchedWatchlistQuotes(watchlist: string[]) {
+function useBatchedWatchlistQuotes(watchlist: string[], enabled: boolean) {
   const [quotes, setQuotes] = React.useState<Record<string, any>>({});
-  const key = watchlist.join(',');
+  const key = enabled ? watchlist.join(',') : '';
   React.useEffect(() => {
     if (!key) { setQuotes({}); return; }
     const symbols = key.split(',');
@@ -116,17 +114,17 @@ function useBatchedWatchlistQuotes(watchlist: string[]) {
 
 import VaultFooter from './components/VaultFooter';
 import DisclaimerBanner from './components/DisclaimerBanner';
-import PrivacyPolicy from './components/PrivacyPolicy';
-import TermsOfService from './components/TermsOfService';
-import GlossaryPage from './components/GlossaryPage';
-import LearningHub from './components/LearningHub';
-import GlobalMarketsPanel from './components/GlobalMarketsPanel';
-import IndianMarketsPanel from './components/IndianMarketsPanel';
-import MarketsDataPanel from './components/MarketsDataPanel';
-import VaultGPT from './components/VaultGPT';
-import VaultGPTMarketSummary from './components/VaultGPTMarketSummary';
-import VaultGPTWatchlistSummary from './components/VaultGPTWatchlistSummary';
-import StocksToBuy from './components/StocksToBuy';
+const PrivacyPolicy = lazy(() => import('./components/PrivacyPolicy'));
+const TermsOfService = lazy(() => import('./components/TermsOfService'));
+const GlossaryPage = lazy(() => import('./components/GlossaryPage'));
+const LearningHub = lazy(() => import('./components/LearningHub'));
+const GlobalMarketsPanel = lazy(() => import('./components/GlobalMarketsPanel'));
+const IndianMarketsPanel = lazy(() => import('./components/IndianMarketsPanel'));
+const MarketsDataPanel = lazy(() => import('./components/MarketsDataPanel'));
+const VaultGPT = lazy(() => import('./components/VaultGPT'));
+const VaultGPTMarketSummary = lazy(() => import('./components/VaultGPTMarketSummary'));
+const VaultGPTWatchlistSummary = lazy(() => import('./components/VaultGPTWatchlistSummary'));
+const StocksToBuy = lazy(() => import('./components/StocksToBuy'));
 
 interface NewsItem {
   title: string;
@@ -1189,6 +1187,10 @@ function useTabRouter(defaultTab: AppTab): [AppTab, (tab: AppTab) => void] {
   return [tab, navigate];
 }
 
+function PageLoading() {
+  return <div role="status" className="min-h-48 flex items-center justify-center gap-2 text-sm text-[var(--color-ink-soft)]"><Loader2 className="w-5 h-5 animate-spin" /> Loading view…</div>;
+}
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -1220,7 +1222,8 @@ export default function App() {
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, []);
-  const [watchlist, setWatchlist] = useState<string[]>([]);
+  const [watchlistState, setWatchlistState] = useState<{owner: string | null; symbols: string[]}>({owner:null,symbols:[]});
+  const watchlist = currentUser && watchlistState.owner === currentUser.uid ? watchlistState.symbols : [];
   const [selectedStockSymbol, setSelectedStockSymbol] = useState<string | null>(null);
   const [pushNotification, setPushNotification] = useState<string | null>(null);
 
@@ -1245,7 +1248,7 @@ export default function App() {
   // state instead of being hidden behind a page you haven't clicked to
   // yet, and nothing has to be re-fetched when you'd have flipped pages.
   // ---------------------------------------------------------------------
-  const batchedQuotes = useBatchedWatchlistQuotes(watchlist);
+  const batchedQuotes = useBatchedWatchlistQuotes(watchlist, !!currentUser && activeTab === 'watchlist' && !legalPage);
   const watchlistLoadedCount = watchlist.filter(sym => batchedQuotes[sym]).length;
 
   useEffect(() => {
@@ -1261,34 +1264,37 @@ export default function App() {
         setCurrentUser(user);
       }
       setAuthLoading(false);
-      if (!user) {
-        setWatchlist([]);
-        setSelectedStockSymbol(null);
-      }
+      const owner = user?.emailVerified ? user.uid : null;
+      setWatchlistState(previous => previous.owner === owner ? previous : {owner,symbols:[]});
+      if (!owner) setSelectedStockSymbol(null);
     });
     return () => unsubscribe();
   }, []);
 
   useEffect(() => {
     if (!currentUser) return;
-    const watchlistRef = collection(db, 'users', currentUser.uid, 'watchlist');
+    const uid = currentUser.uid;
+    let active = true;
+    const watchlistRef = collection(db, 'users', uid, 'watchlist');
     // Subscribe to real-time updates — this fires immediately with cached data
     // even if the user is offline, then syncs when online.
     const unsubscribe = onSnapshot(
       watchlistRef,
       { includeMetadataChanges: false },
       (snapshot) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const items = snapshot.docs
           .map(d => (d.data().symbol || '').toUpperCase())
           .filter(Boolean);
-        setWatchlist(Array.from(new Set(items)));
+        setWatchlistState({owner:uid,symbols:Array.from(new Set(items))});
       },
       (error) => {
-        setWatchlist([]);
+        if (!active || auth.currentUser?.uid !== uid) return;
+        setWatchlistState({owner:uid,symbols:[]});
         setPushNotification('Watchlist sync failed. Check sign-in and Firestore permissions.');
       }
     );
-    return () => unsubscribe();
+    return () => { active = false; unsubscribe(); };
   }, [currentUser]);
 
   const handleToggleWatchlist = async (symbol: string) => {
@@ -1298,7 +1304,10 @@ export default function App() {
       return;
     }
     const cleanSymbol = symbol.trim().toUpperCase();
-    const docPath = `users/${currentUser.uid}/watchlist/${cleanSymbol}`;
+    if (!/^[A-Z0-9&._-]{1,32}$/.test(cleanSymbol)) {
+      setPushNotification('Invalid NSE stock symbol');
+      return;
+    }
     try {
       if (watchlist.includes(cleanSymbol)) {
         await deleteDoc(doc(db, 'users', currentUser.uid, 'watchlist', cleanSymbol));
@@ -1329,10 +1338,10 @@ export default function App() {
   };
 
   // Legal / educational pages — work regardless of auth state.
-  if (legalPage === 'privacy') return <PrivacyPolicy onBack={() => setLegalPage(null)} />;
-  if (legalPage === 'terms')   return <TermsOfService onBack={() => setLegalPage(null)} />;
-  if (legalPage === 'glossary') return <GlossaryPage onBack={() => setLegalPage(null)} />;
-  if (legalPage === 'learn')   return <LearningHub onBack={() => setLegalPage(null)} />;
+  if (legalPage === 'privacy') return <Suspense fallback={<PageLoading />}><PrivacyPolicy onBack={() => setLegalPage(null)} /></Suspense>;
+  if (legalPage === 'terms')   return <Suspense fallback={<PageLoading />}><TermsOfService onBack={() => setLegalPage(null)} /></Suspense>;
+  if (legalPage === 'glossary') return <Suspense fallback={<PageLoading />}><GlossaryPage onBack={() => setLegalPage(null)} /></Suspense>;
+  if (legalPage === 'learn')   return <Suspense fallback={<PageLoading />}><LearningHub onBack={() => setLegalPage(null)} /></Suspense>;
   if (legalPage === 'learnhub') return (
     <div style={{ minHeight: '100vh', background: 'var(--color-paper)', color: 'var(--color-ink)' }}>
       <header style={{ borderBottom: '1px solid var(--color-rule)', padding: '12px 24px', position: 'sticky', top: 0, background: 'var(--color-paper)', zIndex: 40, display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -1619,7 +1628,7 @@ export default function App() {
         </main>
 
         <VaultFooter onLegalPage={setLegalPage} />
-        <VaultGPT watchlist={[]} />
+        <Suspense fallback={null}><VaultGPT watchlist={[]} /></Suspense>
       </div>
     );
   }
@@ -1727,8 +1736,9 @@ export default function App() {
         </div>
         <div className="max-w-7xl mx-auto px-4 py-6 sm:px-8">
         <section className="space-y-6">
+          <Suspense fallback={<PageLoading />}>
           {/* ── MARKETS TAB ─────────────────────────────────────────────── */}
-          <div className={activeTab === 'markets' ? '' : 'hidden'}>
+          {activeTab === 'markets' && <div>
             <div className="space-y-6">
               {/* Full-width NSE news + sidebar with global indices */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1754,10 +1764,10 @@ export default function App() {
               <MarketsDataPanel />
 
             </div>
-          </div>
+          </div>}
 
           {/* ── WATCHLIST TAB ───────────────────────────────────────────── */}
-          <div className={activeTab === 'watchlist' ? '' : 'hidden'}>
+          {activeTab === 'watchlist' && <div>
             <div className="space-y-6">
               {/* Watchlist panel — dark header matching landing page hero */}
               <div className="rounded-2xl overflow-hidden border rule-line shadow-sm">
@@ -1786,7 +1796,7 @@ export default function App() {
                   <div className="bg-[var(--color-paper-raised)] px-6 pt-4 flex items-center gap-2">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--color-ink-soft)]" />
                     <span className="text-[10px] font-tape font-bold text-[var(--color-ink-soft)] uppercase tracking-wider">
-                      Loading live prices — {watchlistLoadedCount} of {watchlist.length} loaded
+                      Loading live prices — {watchlistLoadedCount} of {watchlist.length} resolved
                     </span>
                   </div>
                 )}
@@ -1863,23 +1873,24 @@ export default function App() {
                 userName={currentUser.displayName || currentUser.email || 'Trader'}
               />
             </div>
-          </div>
+          </div>}
 
           {/* ── SCREENER TAB ────────────────────────────────────────────── */}
-          <div className={activeTab === 'screener' ? '' : 'hidden'}>
+          {activeTab === 'screener' && <div>
             <ScreenerSection
               watchlist={watchlist}
               onToggleWatchlist={handleToggleWatchlist}
               selectedStockSymbol={selectedStockSymbol}
               setSelectedStockSymbol={setSelectedStockSymbol}
             />
-          </div>
+          </div>}
+          </Suspense>
         </section>
         </div>
       </main>
 
       <VaultFooter onLegalPage={setLegalPage} />
-      <VaultGPT watchlist={watchlist} />
+      <Suspense fallback={null}><VaultGPT watchlist={watchlist} /></Suspense>
 
       {/* Mobile bottom nav bar — only visible on small screens */}
       <nav className="mobile-bottom-nav" aria-label="Main navigation">
