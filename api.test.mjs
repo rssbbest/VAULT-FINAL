@@ -148,5 +148,7 @@ try {
     const result=spawnSync(process.execPath,['fallback.test.mjs',mode],{stdio:'inherit',timeout:60000});
     assert.equal(result.status,0,'provider outage '+mode);
   }
+  const fullFeed=spawnSync(process.execPath,['authorized.test.mjs'],{stdio:'inherit',timeout:30000});
+  assert.equal(fullFeed.status,0,'authorized snapshot integration');
   process.exit(0);
 } catch (error) { console.error(error); process.exit(1); }
