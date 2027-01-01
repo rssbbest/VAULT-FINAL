@@ -38,13 +38,14 @@ import {
 } from 'lucide-react';
 
 import AuthCard from './components/AuthCard';
+import {isUsableQuote,refreshedQuote,type WatchlistQuote} from './utils/quotePresentation';
 const ScreenerSection = lazy(() => import('./components/ScreenerSection'));
 const AlertsStream = lazy(() => import('./components/AlertsStream'));
 const WatchlistCard = lazy(() => import('./components/WatchlistCard'));
 
 // Stream each cycle independently. Retry only unresolved symbols via HTTP.
 function useBatchedWatchlistQuotes(watchlist: string[], enabled: boolean) {
-  const [quotes, setQuotes] = React.useState<Record<string, any>>({});
+  const [quotes, setQuotes] = React.useState<Record<string, WatchlistQuote>>({});
   const key = enabled ? watchlist.join(',') : '';
   React.useEffect(() => {
     if (!key) { setQuotes({}); return; }
@@ -59,9 +60,9 @@ function useBatchedWatchlistQuotes(watchlist: string[], enabled: boolean) {
       const pending = new Set(symbols);
       let ended = false;
       function accept(symbol: string, quote: any) {
-        if (stopped || !pending.has(symbol) || quote?.symbol !== symbol || !quote.success) return;
+        if (stopped || !pending.has(symbol) || !isUsableQuote(quote,symbol)) return;
         pending.delete(symbol);
-        setQuotes(old => ({ ...old, [symbol]:quote }));
+        setQuotes(old => ({ ...old, [symbol]:refreshedQuote(old[symbol],quote,symbol) }));
       }
       async function finish() {
         if (ended || stopped) return;
@@ -84,7 +85,7 @@ function useBatchedWatchlistQuotes(watchlist: string[], enabled: boolean) {
           const failures = batch.filter(sym=>pending.has(sym));
           if (failures.length) setQuotes(old => {
             const next = {...old};
-            for (const symbol of failures) next[symbol] = {symbol,success:false,error:'Quote unavailable. Retrying automatically.'};
+            for (const symbol of failures) next[symbol] = refreshedQuote(old[symbol],null,symbol);
             return next;
           });
         }
@@ -1796,7 +1797,7 @@ export default function App() {
                   <div className="bg-[var(--color-paper-raised)] px-6 pt-4 flex items-center gap-2">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--color-ink-soft)]" />
                     <span className="text-[10px] font-tape font-bold text-[var(--color-ink-soft)] uppercase tracking-wider">
-                      Loading live prices — {watchlistLoadedCount} of {watchlist.length} resolved
+                      Loading quotes — {watchlistLoadedCount} of {watchlist.length} resolved
                     </span>
                   </div>
                 )}
@@ -1823,7 +1824,7 @@ export default function App() {
                       </div>
                       <p className="text-sm font-bold text-[var(--color-ink)] font-display">Your watchlist is empty</p>
                       <p className="text-[11px] text-[var(--color-ink-soft)] max-w-xs mx-auto mt-2 leading-relaxed">
-                        Search for NSE stocks in the Screener and add them here to track live prices and filings.
+                        Search for NSE stocks in the Screener and add them here to track latest available prices and filings.
                       </p>
                       <button
                         onClick={() => setActiveTab('screener')}

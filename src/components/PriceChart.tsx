@@ -132,16 +132,11 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
   // server's own prevClose — the SAME prevClose the header derives its
   // number from) so the chart and header can never disagree. Only fall back
   // to the liveRow-vs-history calc if latestQuote isn't available yet.
-  const lastClose = tableSeries.length > 0 ? tableSeries[tableSeries.length - 1].price : null;
-  const todayPctChange = latestQuote && latestQuote.prevClose > 0
-    ? Number((((latestQuote.ltp - latestQuote.prevClose) / latestQuote.prevClose) * 100).toFixed(2))
-    : (liveRow && lastClose && lastClose > 0)
-    ? Number((((liveRow.price - lastClose) / lastClose) * 100).toFixed(2))
-    : null;
+  const todayPctChange = latestQuote && Number.isFinite(latestQuote.chgPct) ? latestQuote.chgPct : null;
 
   // Inject live row into table if it's a new date (today's market is open or recently closed)
   let tableRows = [...tableSeries];
-  const showLiveRow = liveRow && liveRow.date !== lastHistoryDate && liveRow.price > 0;
+  const showLiveRow = liveRow && liveRow.date > lastHistoryDate && liveRow.price > 0;
   const liveTableEntry: HistoryPoint | null = showLiveRow && todayPctChange !== null
     ? { date: liveRow!.date, price: liveRow!.price, pctChange: todayPctChange }
     : null;
@@ -316,7 +311,7 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
             {hoveredIndex !== null
               ? formatDate(selectedPoint.date, chartRange === '1d')
               : liveTableEntry
-              ? <>{formatDate(liveTableEntry.date)} <span className="text-[7px] font-black bg-[var(--color-ledger-green)] text-white px-1 py-0.5 rounded uppercase tracking-wide">Live</span></>
+              ? <>{formatDate(liveTableEntry.date)} <span className="text-[7px] font-black bg-[var(--color-ledger-green)] text-white px-1 py-0.5 rounded uppercase tracking-wide">Quote</span></>
               : formatDate(selectedPoint.date, chartRange === '1d')
             }
           </p>

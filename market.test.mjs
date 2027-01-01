@@ -124,3 +124,24 @@ const damaged=validateAuthorizedSnapshot({...providerInput,rows:[licensedRows[0]
 assert.equal(damaged.count,1);assert.equal(damaged.partial,true);
 assert.equal(validateAuthorizedSnapshot({...providerInput,rows:[{...licensedRows[0],dailyHistory:{...dailyHistory,priceBasis:'raw'},fundamentals:{asOf:'2027-01-02',peRatio:1}}]},snapshotNow).stocks[0].rsi14,undefined);
 console.log('Authorized 500-stock feed, session and advanced screener assertions passed');
+
+// Quote refresh and prior-session financial arithmetic regressions.
+import {isUsableQuote,refreshedQuote,quotedSessionRow,previousSessionPivots} from './src/utils/quotePresentation.ts';
+const q={symbol:'TCS',currency:'INR',success:true,ltp:111,prevClose:100,chgPct:11,quoteDate:'2024-03-04'};
+const prior={date:'2024-03-01',price:100,high:110,low:90,pctChange:2};
+const current={date:'2024-03-04',price:111,high:120,low:99,pctChange:11};
+assert.equal(isUsableQuote(q,'TCS'),true);
+assert.equal(isUsableQuote({...q,quoteDate:'2024-02-30'},'TCS'),false);
+assert.equal(isUsableQuote({...q,chgPct:NaN},'TCS'),false);
+assert.equal(isUsableQuote(q,'INFY'),false);
+assert.equal(refreshedQuote(q,null,'TCS').refreshFailed,true);
+assert.equal(refreshedQuote(q,{...q,quoteDate:'2024-03-01'},'TCS').quoteDate,'2024-03-04');
+assert.equal(refreshedQuote(q,{...q,ltp:112},'TCS').refreshFailed,false);
+assert.equal(refreshedQuote(undefined,null,'TCS').success,false);
+assert.deepEqual(previousSessionPivots(q,[prior,current]),{date:'2024-03-01',p:100,r1:110,r2:120,s1:90,s2:80});
+assert.equal(previousSessionPivots({...q,prevClose:99},[prior,current]),null);
+assert.equal(previousSessionPivots(q,[{...prior,high:null},current]),null);
+assert.equal(quotedSessionRow(q,[current]),null);
+assert.equal(quotedSessionRow(q,[prior]).date,'2024-03-04');
+assert.equal(quotedSessionRow({...q,quoteDate:'2024-02-28'},[prior]),null);
+console.log('Dated quote and pivot regressions passed');

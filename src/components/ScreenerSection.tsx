@@ -1,4 +1,5 @@
 import {startDate} from '../utils/window';
+import {isUsableQuote,quotedSessionRow,previousSessionPivots} from '../utils/quotePresentation';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Search,
@@ -2019,7 +2020,8 @@ export default function ScreenerSection({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const [quote, setQuote] = useState<Quote | null>(null);
+  const [quoteState, setQuote] = useState<Quote | null>(null);
+  const quote = quoteState?.symbol===selectedStockSymbol ? quoteState : null;
   const [loadingQuote, setLoadingQuote] = useState(false);
 
   const [chartRange, setChartRange] = useState<ChartRange>('1mo');
@@ -2072,7 +2074,7 @@ export default function ScreenerSection({
     const fetchQuote = () => {
       fetch(`/api/stocks/quote?symbols=${encodeURIComponent(selectedStockSymbol)}`, {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(25000)])})
         .then(res => res.json())
-        .then(data => { if (!cancelled) { setQuote(data.quotes?.[selectedStockSymbol] || null); setLoadingQuote(false); } })
+        .then(data => { if (!cancelled) { const candidate=data.quotes?.[selectedStockSymbol]; setQuote(isUsableQuote(candidate,selectedStockSymbol) ? candidate : {symbol:selectedStockSymbol,success:false,error:'Quote unavailable.'}); setLoadingQuote(false); } })
         .catch(() => { if (!cancelled) { setQuote({ symbol: selectedStockSymbol, success: false, error: 'Live price unavailable right now.' }); setLoadingQuote(false); } });
     };
     fetchQuote();
@@ -2210,37 +2212,8 @@ export default function ScreenerSection({
   );
   const isWatching = selectedStockSymbol ? watchlist.includes(selectedStockSymbol) : false;
 
-  // --- Derive the accurate 1D change from the last two closed sessions ---
-  const historyDerived1D: { chg: number; chgPct: number; prevClose: number } | null = (() => {
-    if (history1M.length >= 2) {
-      const prev = history1M[history1M.length - 2].price;
-      const last = history1M[history1M.length - 1].price;
-      const chg = Number((last - prev).toFixed(2));
-      const chgPct = Number(((chg / prev) * 100).toFixed(2));
-      return { chg, chgPct, prevClose: prev };
-    }
-    return null;
-  })();
-
-  // Build liveRow for table: today's intraday price if market is currently open
-  // (i.e. quoteDate matches today and quote price differs from close already in history)
-  //
-  // CORRECTED: the fallback when quote.quoteDate is missing used to be
-  // `new Date().toISOString().slice(0, 10)` — the UTC date, which is wrong
-  // for ~5.5 hours every night (IST is UTC+5:30). quote.quoteDate is now
-  // always IST-correct server-side, so this fallback should match.
-  const liveRow = (() => {
-    if (!quote || !quote.success || !quote.ltp) return null;
-    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-    const quoteDate: string = quote.quoteDate || new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10);
-    const lastMergedDate = history1M.length > 0 ? history1M[history1M.length - 1].date : '';
-    // Only show as "live" if the quote price is different from what's already in merged history
-    // (meaning the market is still open intraday — not a settled close)
-    const alreadyInHistory = lastMergedDate === quoteDate &&
-      Math.abs(history1M[history1M.length - 1].price - quote.ltp) < 0.01;
-    if (alreadyInHistory) return null;
-    return { date: quoteDate, price: quote.ltp, isLive: true };
-  })();
+  const liveRow = quotedSessionRow(quote,history3M);
+  const pivots = previousSessionPivots(quote,history3M);
 
   return (
     <div className="rounded-2xl overflow-hidden border rule-line shadow-sm">
@@ -2347,6 +2320,7 @@ export default function ScreenerSection({
             <div className="flex items-center gap-3 flex-wrap justify-end">
               <div className="text-right">
                 <p className="text-[12px] text-[var(--color-ink-soft)] font-bold uppercase tracking-wider font-tape">Price · 1D Change</p>
+                {quote?.success && <p className="text-[10px] text-[var(--color-ink-soft)] font-tape">Session {quote.quoteDate}</p>}
                 {loadingQuote ? (
                   <Loader2 className="w-4 h-4 text-[var(--color-ink)] animate-spin mt-1 inline-block" />
                 ) : quote && quote.success ? (
@@ -2364,7 +2338,7 @@ export default function ScreenerSection({
                       // PriceChart's 1D pill now uses via latestQuote. Prefer
                       // the server's number so every "1D change" on this page
                       // (header, chart pill, chart badge) reads identically.
-                      const pct = quote.chgPct ?? historyDerived1D?.chgPct ?? 0;
+                      const pct = quote.chgPct;
                       return (
                         <span className="text-xs font-bold flex items-center"
                           style={{ color: pct >= 0 ? 'var(--color-ledger-green)' : 'var(--color-brick)' }}>
@@ -2421,15 +2395,10 @@ export default function ScreenerSection({
 
           {/* Price range tiles: Day Open / Prev Close / Day High/Low + 52W */}
           {quote && quote.success && (() => {
-            // Daily Pivot Points: P=(H+L+C)/3  R1=2P-L  R2=P+(H-L)  S1=2P-H  S2=P-(H-L)
-            const h = quote.dayHigh;
-            const l = quote.dayLow;
-            const c = (quote as any).prevClose || quote.ltp;
-            const pivotP = h && l && c ? ((h + l + c) / 3) : null;
-            const pivotR1 = pivotP && l ? (2 * pivotP - l) : null;
-            const pivotR2 = pivotP && h && l ? (pivotP + (h - l)) : null;
-            const pivotS1 = pivotP && h ? (2 * pivotP - h) : null;
-            const pivotS2 = pivotP && h && l ? (pivotP - (h - l)) : null;
+            // Classic pivots use the same prior completed daily bar's H/L/C.
+            const pivotP=pivots?.p ?? null;
+            const pivotR1=pivots?.r1 ?? null, pivotR2=pivots?.r2 ?? null;
+            const pivotS1=pivots?.s1 ?? null, pivotS2=pivots?.s2 ?? null;
             const fmtPvt = (v: number | null) => v ? `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '—';
             // Day Open: the quote endpoint's dayOpen can come back null (Yahoo's
             // v7/meta open fields both frequently omit it for NSE symbols — see
@@ -2439,7 +2408,8 @@ export default function ScreenerSection({
             // first 5-minute bar's *close* (which can differ once price moves
             // within that first 5-minute window) and not a guess.
             const intraday1d = mergedSeriesMap['1d'] || [];
-            const realDayOpen = (quote as any).dayOpen ?? (intraday1d[0] as any)?.open ?? null;
+            const sameSession=intraday1d.find(bar=>bar.date.slice(0,10)===quote.quoteDate);
+            const realDayOpen = (quote as any).dayOpen ?? sameSession?.open ?? null;
             return (
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -2459,7 +2429,7 @@ export default function ScreenerSection({
                 </div>
                 {pivotP && (
                   <div className="bg-[var(--color-paper)] border rule-line rounded-xl p-4 space-y-2">
-                    <p className="text-[11px] font-tape font-bold text-[var(--color-ink-soft)] uppercase tracking-wider">Daily Pivot Points <span className="text-[10px] font-normal opacity-60">· P=(H+L+C)/3 · CPR</span></p>
+                    <p className="text-[11px] font-tape font-bold text-[var(--color-ink-soft)] uppercase tracking-wider">Daily Pivot Points <span className="text-[10px] font-normal opacity-60">· prior session {pivots?.date} · P=(H+L+C)/3</span></p>
                     <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                       {[
                         { label: 'S2', value: fmtPvt(pivotS2), tone: 'text-[var(--color-brick)]' },
