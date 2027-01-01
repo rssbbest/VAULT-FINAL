@@ -381,9 +381,9 @@ const STAGGER_MS = 120;
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 export default function MarketsDataPanel() {
-  const [moversData, setMoversData]         = useState<{ gainers: StockRow[]; losers: StockRow[]; success: boolean; source?: string } | null>(null);
-  const [activeData, setActiveData]         = useState<{ byVolume: StockRow[]; byValue: StockRow[]; success: boolean } | null>(null);
-  const [weekData, setWeekData]             = useState<{ highs: StockRow[]; lows: StockRow[]; success: boolean } | null>(null);
+  const [moversData, setMoversData]         = useState<{ gainers: StockRow[]; losers: StockRow[]; success: boolean; source?: string; universe?:string; count?:number; fetchedAt?:string } | null>(null);
+  const [activeData, setActiveData]         = useState<{ byVolume: StockRow[]; byValue: StockRow[]; success: boolean; source?:string; universe?:string; count?:number; fetchedAt?:string } | null>(null);
+  const [weekData, setWeekData]             = useState<{ highs: StockRow[]; lows: StockRow[]; success: boolean; source?:string; universe?:string; count?:number; fetchedAt?:string } | null>(null);
   const [fiiData, setFiiData]               = useState<{ latest: FiiDiiDay | null; history: FiiDiiDay[]; success: boolean; source?: string } | null>(null);
   const [sectorData, setSectorData]         = useState<{ sectors: Sector[]; success: boolean; source?: string } | null>(null);
   const [dealsData, setDealsData]           = useState<{ block: DealRow[]; bulk: DealRow[]; success: boolean } | null>(null);
@@ -462,6 +462,7 @@ export default function MarketsDataPanel() {
   const isYahooFallback = [moversData?.source, sectorData?.source, (activeData as any)?.source, (weekData as any)?.source]
     .some(src => src && fallbackSources.has(src));
 
+  const coverage = (data:{universe?:string;count?:number;fetchedAt?:string}|null) => data?.universe ? <p className="text-[10px] text-[var(--color-ink-soft)] mb-2">{data.universe} · {data.count ?? '—'} returned{data.fetchedAt ? ' · fetched '+new Date(data.fetchedAt).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})+' IST' : ''}</p> : null;
   return (
     <div className="space-y-4">
 
@@ -477,7 +478,7 @@ export default function MarketsDataPanel() {
           )}
           {isYahooFallback && !loading && (
             <span className="text-[10px] font-bold font-tape px-1.5 py-0.5 rounded-full bg-[var(--color-brass)]/15 text-[var(--color-brass)] uppercase tracking-wide">
-              Prev Session
+              Yahoo fallback
             </span>
           )}
         </div>
@@ -508,6 +509,7 @@ export default function MarketsDataPanel() {
               <TabPill active={moversTab === 'losers'} onClick={() => setMoversTab('losers')}>Losers</TabPill>
             </div>
           </div>
+          {coverage(moversData)}
           {!finished['movers'] ? <CardSkeleton /> : moversData?.success ? (
             <div className="space-y-0.5 overflow-y-auto max-h-[320px]">
               {(moversTab === 'gainers' ? moversData.gainers : moversData.losers).slice(0, 15).map(r => (
@@ -533,6 +535,7 @@ export default function MarketsDataPanel() {
               <TabPill active={activeTab === 'value'} onClick={() => setActiveTab('value')}>Value</TabPill>
             </div>
           </div>
+          {coverage(activeData)}
           {!finished['most-active'] ? <CardSkeleton /> : activeData?.success ? (
             <div className="space-y-0.5 overflow-y-auto max-h-[320px]">
               {(activeTab === 'volume' ? activeData.byVolume : activeData.byValue).slice(0, 12).map(r => (
@@ -544,7 +547,7 @@ export default function MarketsDataPanel() {
                   ) : undefined}
                 />
               ))}
-              {(activeTab === 'volume' ? activeData.byVolume : activeData.byValue).length === 0 && <Empty />}
+              {(activeTab === 'volume' ? activeData.byVolume : activeData.byValue).length === 0 && <p className="text-xs text-[var(--color-ink-soft)] py-4">No reported {activeTab === 'value' ? 'traded value' : 'volume'} available.</p>}
             </div>
           ) : <Empty />}
         </div>
@@ -556,10 +559,11 @@ export default function MarketsDataPanel() {
               <SectionHead icon={<BarChart2 className="w-4 h-4" />} label="52-Week" color="#8B5CF6" />
             </div>
             <div className="flex gap-1">
-              <TabPill active={weekTab === 'high'} onClick={() => setWeekTab('high')}>New Highs</TabPill>
-              <TabPill active={weekTab === 'low'} onClick={() => setWeekTab('low')}>New Lows</TabPill>
+              <TabPill active={weekTab === 'high'} onClick={() => setWeekTab('high')}>Near highs (2%)</TabPill>
+              <TabPill active={weekTab === 'low'} onClick={() => setWeekTab('low')}>Near lows (2%)</TabPill>
             </div>
           </div>
+          {coverage(weekData)}
           {!finished['52week'] ? <CardSkeleton /> : weekData?.success ? (
             <div className="space-y-0.5 overflow-y-auto max-h-[320px]">
               {(weekTab === 'high' ? weekData.highs : weekData.lows).slice(0, 12).map(r => (
@@ -575,7 +579,7 @@ export default function MarketsDataPanel() {
                   ) : undefined}
                 />
               ))}
-              {(weekTab === 'high' ? weekData.highs : weekData.lows).length === 0 && <Empty />}
+              {(weekTab === 'high' ? weekData.highs : weekData.lows).length === 0 && <p className="text-xs text-[var(--color-ink-soft)] py-4">No stocks in the returned universe within 2% of this extreme.</p>}
             </div>
           ) : <Empty />}
         </div>
