@@ -157,3 +157,11 @@ assert.equal(parseQuoteSymbols(['TCS'],false),null);
 assert.equal(parseQuoteSymbols(Array.from({length:201},(_,i)=>'B'+i).join(','),false),null);
 assert.equal(parseQuoteSymbols(Array.from({length:11},(_,i)=>'B'+i).join(','),true),null);
 console.log('Quote period returns and request limit regressions passed');
+
+import {BoundedCache,providerQueueHasRoom} from './src/utils/resourceLimits.ts';
+const tiny=new BoundedCache(2,80,50);
+tiny.set('a','one');tiny.set('b','two');assert.equal(tiny.get('a'),'one');tiny.set('c','three');assert.equal(tiny.get('b'),undefined);assert.equal(tiny.get('a'),'one');assert.equal(tiny.size,2);
+tiny.set('a','x'.repeat(100));assert.equal(tiny.get('a'),undefined);assert.equal(tiny.size,1);
+const sizeBound=new BoundedCache(10,20,20);sizeBound.set('x','x'.repeat(10));sizeBound.set('y','y'.repeat(10));assert.equal(sizeBound.size,1);assert.ok(sizeBound.serializedBytes<=20);sizeBound.delete('y');assert.equal(sizeBound.serializedBytes,0);
+assert.equal(providerQueueHasRoom('high',399,100),true);assert.equal(providerQueueHasRoom('high',400,0),false);assert.equal(providerQueueHasRoom('low',400,99),true);assert.equal(providerQueueHasRoom('low',0,100),false);
+console.log('Backend resource-limit assertions passed');

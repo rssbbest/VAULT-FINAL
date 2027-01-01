@@ -6,6 +6,7 @@ const now = Math.floor(Date.now()/1000);
 const tickers = ['M&M','TCS','INFY', ...Array.from({length:20},(_,i)=>'TEST'+i)];
 process.env.PORT='4142';
 process.env.NODE_ENV='production';
+process.env.RENDER_GIT_COMMIT='1234567890abcdef1234567890abcdef12345678';
 let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0,extraCharts=0;
 const chartCalls = new Map();
 globalThis.fetch = async input => {
@@ -90,6 +91,7 @@ globalThis.fetch = async input => {
 try {
   await import('./build/server.cjs');
   const get = path => request('http://127.0.0.1:4142/api/'+path,{signal:AbortSignal.timeout(35000)});
+  assert.deepEqual(await (await get('health')).json(),{ok:true,release:'1234567890ab'});
   const news = await (await get('news/top')).json();
   assert.equal(news.news.length,1);
   assert.equal(news.news[0].title,'Nifty shares rise TCS TEST19');
