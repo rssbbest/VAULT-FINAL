@@ -170,10 +170,13 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
   if (loading || rangeIsLoading) {
     return (
       <div className="space-y-3">
-        {/* Range pill skeletons */}
+        {/* Keep ranges interactive while a request is in flight. */}
         <div className="flex flex-wrap gap-1.5">
-          {(['1D','1W','1M','3M','6M','1Y','YTD','3Y','5Y','MAX'] as const).map((r, i) => (
-            <div key={i} className="h-7 rounded-lg bg-[var(--color-rule)] animate-pulse" style={{ width: 36 + (i % 3) * 6 }} />
+          {allRanges.map(r => (
+            <button key={r} onClick={() => onRangeChange(r)}
+              className={`px-3 py-1.5 rounded-lg text-[10px] font-bold font-tape ${chartRange === r ? 'bg-[var(--color-ink)] text-white' : 'bg-[var(--color-paper)] border rule-line text-[var(--color-ink-soft)]'}`}>
+              {RANGE_LABELS[r]}
+            </button>
           ))}
         </div>
         {/* Chart area shimmer */}
@@ -198,7 +201,7 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
     );
   }
 
-  if (error || series.length < 2) {
+  if (series.length < 2) {
     return (
       <div className="space-y-4">
         <div className="flex flex-wrap gap-1.5">
