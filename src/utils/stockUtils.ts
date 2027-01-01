@@ -383,7 +383,7 @@ export function computeTechnicals(
   let series: HistoryPoint[] | undefined;
   for (const r of preference) {
     const s = seriesMap[r];
-    if (s && s.length >= 10) { rangeUsed = r; series = s; break; }
+    if (s && s.length >= 10 && s.every((p,i) => Number.isFinite(p.price) && p.price > 0 && (i === 0 || p.date > s[i-1].date))) { rangeUsed = r; series = s; break; }
   }
   if (!series || !rangeUsed) return null;
 
@@ -393,7 +393,7 @@ export function computeTechnicals(
   const highs = series.map(p => p.high ?? NaN);
   const lows = series.map(p => p.low ?? NaN);
   const valid = (n: number) => series!.slice(-n).every(p => p.high != null && p.low != null &&
-    Number.isFinite(p.high) && Number.isFinite(p.low) && p.high >= p.low);
+    Number.isFinite(p.high) && Number.isFinite(p.low) && p.low > 0 && p.low <= p.price && p.high >= p.price);
 
   // SMAs
   const sma20 = smaOf(prices, 20);
@@ -530,4 +530,22 @@ export function computeTechnicals(
     pctFromHigh52,
     pctFromLow52,
   };
+}
+
+export function calendarYtdReturn(series: HistoryPoint[], yearStart: string): number | null {
+  const previous = series.filter(p => p.date < yearStart).at(-1);
+  const latest = series.filter(p => p.date >= yearStart).at(-1);
+  if (!previous || !latest || !Number.isFinite(previous.price) || !Number.isFinite(latest.price) || previous.price <= 0 || latest.price <= 0) return null;
+  return Number(((latest.price / previous.price - 1) * 100).toFixed(2));
+}
+export function chartOverlays(series: HistoryPoint[], type: 'EMA20' | 'SMA50' | 'BB20' | 'none') {
+  const prices = series.map(p => p.price);
+  const ema = type === 'EMA20' ? emaSeriesOf(prices,20) : [];
+  const result = new Map<string,{ma:number|null;bbUpper:number|null;bbLower:number|null}>();
+  series.forEach((p,i) => {
+    const bb = type === 'BB20' ? bollingerOf(prices.slice(Math.max(0,i-19),i+1)) : null;
+    const ma = type === 'EMA20' ? ema[i] ?? null : type === 'SMA50' ? smaOf(prices.slice(Math.max(0,i-49),i+1),50) : bb?.mid ?? null;
+    result.set(p.date,{ma:ma == null ? null : Number(ma.toFixed(2)),bbUpper:bb?.upper ?? null,bbLower:bb?.lower ?? null});
+  });
+  return result;
 }

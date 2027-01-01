@@ -1,6 +1,8 @@
 import React, { useState, useRef } from 'react';
 import { Loader2, AlertTriangle, TrendingUp, TrendingDown } from 'lucide-react';
 import type { HistoryPoint } from '../types';
+import { calendarYtdReturn } from '../utils/stockUtils';
+import { startDate } from '../utils/window';
 
 export type ChartRange = '1d' | '1wk' | '15d' | '1mo' | '2mo' | '3mo' | '6mo' | '9mo' | '1y' | '3y' | '5y' | 'max' | 'ytd';
 
@@ -79,19 +81,6 @@ function calcGrowth(series: HistoryPoint[]): number | null {
 // below from liveRow vs the last daily close) already does this, so the 1D
 // pill now uses that directly instead of recomputing a different metric
 // from the intraday series.
-function calc1DGrowth(
-  intradaySeries: HistoryPoint[] | undefined,
-  todayPctChange: number | null
-): number | null {
-  if (todayPctChange !== null) return todayPctChange;
-  // Fallback (e.g. before the live quote has loaded): use the intraday
-  // series' own day-over-day pctChange field, which the server computes
-  // against the session's open — not perfect, but better than nothing while
-  // todayPctChange is unavailable.
-  if (!intradaySeries || intradaySeries.length === 0) return null;
-  return intradaySeries[intradaySeries.length - 1].pctChange ?? null;
-}
-
 function smoothPath(points: { x: number; y: number }[]): string {
   if (points.length < 2) return '';
   let d = `M ${points[0].x} ${points[0].y}`;
@@ -162,7 +151,8 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
   // strip — it must use the same vs-prev-close definition, not vs-today's-
   // open, or the two numbers contradict each other on screen (the exact bug
   // reported: Closing Price -1.74% next to 1D Growth +5.32%).
-  const growth = chartRange === '1d' ? calc1DGrowth(seriesMap['1d'], todayPctChange) : calcGrowth(series);
+  const growthOf = (r: ChartRange) => r === '1d' ? todayPctChange : r === 'ytd' ? calendarYtdReturn(seriesMap['1y'] || [],startDate('ytd')) : calcGrowth(seriesMap[r] || []);
+  const growth = growthOf(chartRange);
 
   // Shimmer skeleton for lazy-loaded ranges (6M/1Y/3Y shown while data fetches)
   const rangeIsLoading = !loading && seriesMap[chartRange] === undefined;
@@ -206,7 +196,7 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
       <div className="space-y-4">
         <div className="flex flex-wrap gap-1.5">
           {allRanges.map(r => {
-            const g = r === '1d' ? calc1DGrowth(seriesMap['1d'], todayPctChange) : calcGrowth(seriesMap[r] || []);
+            const g = growthOf(r);
             return (
               <button
                 key={r}
@@ -275,7 +265,7 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
       {/* Range selector with growth badges */}
       <div className="flex flex-wrap gap-1.5">
         {allRanges.map(r => {
-          const g = r === '1d' ? calc1DGrowth(seriesMap['1d'], todayPctChange) : calcGrowth(seriesMap[r] || []);
+          const g = growthOf(r);
           const isActive = chartRange === r;
           // CORRECTED: this used to be `(seriesMap[r] || []).length >= 2`,
           // which disables the button for any range that hasn't been fetched
@@ -353,19 +343,19 @@ export default function PriceChart({ seriesMap, liveRow, latestQuote, loading, e
               // never disagree.
               const chg = hoveredIndex !== null
                 ? selectedPoint.pctChange
-                : todayPctChange ?? liveTableEntry?.pctChange ?? selectedPoint.pctChange;
+                : todayPctChange;
               return (
                 <>
                   <span className="text-sm font-black text-[var(--color-ink)]">
                     ₹{displayPoint.price.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                   </span>
-                  <span
+                  {chg !== null && <span
                     className="text-[10px] font-bold flex items-center gap-0.5"
                     style={{ color: chg >= 0 ? 'var(--color-ledger-green)' : 'var(--color-brick)' }}
                   >
                     {chg >= 0 ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
-                    {chg >= 0 ? '+' : ''}{chg}%
-                  </span>
+                    {chg >= 0 ? '+' : ''}{chg}%{hoveredIndex !== null && chartRange === '1d' ? ' vs open' : ''}
+                  </span>}
                 </>
               );
             })()}

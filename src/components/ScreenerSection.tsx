@@ -26,7 +26,7 @@ import {
 
 // ---------------------------------------------------------------------------
 import { popularTickers } from '../data/popularTickers';
-import { computeRatometer, computeTechnicals, type RatometerResult, type TechnicalsResult } from '../utils/stockUtils';
+import { computeRatometer, computeTechnicals, chartOverlays, type RatometerResult, type TechnicalsResult } from '../utils/stockUtils';
 import type { Quote, HistoryPoint, Announcement, SearchResult } from '../types';
 import PriceChart, { type ChartRange } from './PriceChart';
 import RatometerDial from './RatometerDial';
@@ -486,26 +486,10 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
   }, [seriesMap, range]);
   const usingRealOhlc = displayBars.length === seriesMap[range]?.length;
   const overlayValues: { ma: number | null; bbUpper: number | null; bbLower: number | null }[] = useMemo(() => {
-    return displayBars.map((_, i) => {
-      if (maType === 'EMA20' && i >= 19) {
-        const k = 2 / 21;
-        let ema = displayBars.slice(0, 20).reduce((s, b) => s + b.close, 0) / 20;
-        for (let j = 20; j <= i; j++) ema = displayBars[j].close * k + ema * (1 - k);
-        return { ma: parseFloat(ema.toFixed(2)), bbUpper: null, bbLower: null };
-      }
-      if (maType === 'SMA50' && i >= 49) {
-        const sma = displayBars.slice(i - 49, i + 1).reduce((s, b) => s + b.close, 0) / 50;
-        return { ma: parseFloat(sma.toFixed(2)), bbUpper: null, bbLower: null };
-      }
-      if (maType === 'BB20' && i >= 19) {
-        const slice = displayBars.slice(i - 19, i + 1).map(b => b.close);
-        const sma = slice.reduce((s, v) => s + v, 0) / 20;
-        const std = Math.sqrt(slice.reduce((s, v) => s + (v - sma) ** 2, 0) / 20);
-        return { ma: parseFloat(sma.toFixed(2)), bbUpper: parseFloat((sma + 2 * std).toFixed(2)), bbLower: parseFloat((sma - 2 * std).toFixed(2)) };
-      }
-      return { ma: null, bbUpper: null, bbLower: null };
-    });
-  }, [displayBars, maType]);
+    const history = seriesMap['1y'] || seriesMap[range] || [];
+    const full = chartOverlays(history,maType);
+    return displayBars.map(bar => full.get(bar.date) ?? {ma:null,bbUpper:null,bbLower:null});
+  }, [displayBars, maType, seriesMap, range]);
 
   const fmtDate = (d: string) => {
     const dt = new Date(d);
@@ -578,7 +562,7 @@ function CandlestickPanel({ symbol, seriesMap }: { symbol: string; seriesMap: Pa
 
   const patternBars: { bar: OHLCBar; pattern: string; globalIdx: number }[] = [];
   bars.slice(-20).forEach((b, i) => {
-    const globalIdx = bars.length - 20 + i;
+    const globalIdx = Math.max(0,bars.length - 20) + i;
     if (globalIdx < 0) return;
     const pat = detectCandlePattern(bars, globalIdx);
     if (pat) patternBars.push({ bar: b, pattern: pat, globalIdx });
@@ -2232,22 +2216,6 @@ export default function ScreenerSection({
       const chg = Number((last - prev).toFixed(2));
       const chgPct = Number(((chg / prev) * 100).toFixed(2));
       return { chg, chgPct, prevClose: prev };
-    }
-    return null;
-  })();
-
-  // --- Derive YTD % change from ytd series ---
-  const ytdDerived: { chgPct: number; startPrice: number; endPrice: number } | null = (() => {
-    const ytdSeries = mergedSeriesMap['ytd'] || [];
-    if (ytdSeries.length >= 2) {
-      const startPrice = ytdSeries[0].price;
-      const endPrice = ytdSeries[ytdSeries.length - 1].price;
-      const chgPct = Number((((endPrice - startPrice) / startPrice) * 100).toFixed(2));
-      return { chgPct, startPrice, endPrice };
-    }
-    // Fallback: use server-returned ytdPct from quote
-    if (quote?.success && (quote as any).ytdPct != null) {
-      return { chgPct: (quote as any).ytdPct, startPrice: 0, endPrice: quote.ltp };
     }
     return null;
   })();
