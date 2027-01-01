@@ -3,8 +3,8 @@
 ## 1. Prepare the deployment
 
 - Rotate the exposed Finnhub credential. Earlier Git history still contains it. Set FINNHUB_API_KEY only on Render.
-- Check the Firebase project ID against the intended default database. Export current rules before changing them. Test owner create/list/delete, a mismatched userId, invalid symbols and cross-account denial in a staging project. Deploy firestore.rules separately from Render. Authorize the Render hostname for Google login.
-- Use Node 22.18.0, npm ci --include=dev, npm run build, npm start and /api/health. See render.yaml. Preserve existing environment settings. For email verify EMAIL_SERVICE, EMAIL_USER, EMAIL_PASS and CONTACT_EMAIL. For chat configure an enabled provider via GROQ_API_KEY, GEMINI_API_KEY, CEREBRAS_API_KEY or OPENROUTER_API_KEY.
+- Check the Firebase project ID against the intended default database. Export current rules before changing them. Run the Firebase emulator CI checks; separately test owner create/list/delete, a mismatched userId, invalid symbols and cross-account denial in a staging project. Deploy firestore.rules separately from Render. Authorize the Render hostname for Google login.
+- Use Node 24.14.1, npm ci --include=dev, npm run build, npm start and /api/health. See render.yaml. Preserve existing environment settings. For email verify EMAIL_SERVICE, EMAIL_USER, EMAIL_PASS and CONTACT_EMAIL. For chat configure an enabled provider via GROQ_API_KEY, GEMINI_API_KEY, CEREBRAS_API_KEY or OPENROUTER_API_KEY.
 - Run npm run lint, node market.test.mjs and node api.test.mjs after building. API tests replace outbound fetch with fixtures. They do not test live access.
 
 ## 2. Validate staging before promotion
