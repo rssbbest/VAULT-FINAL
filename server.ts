@@ -788,6 +788,26 @@ async function mapInChunks<T, R>(items: T[], chunkSize: number, fn: (item: T) =>
 // and /api/stocks/quote-stream (SSE) so the actual Yahoo-parsing logic lives
 // in exactly one place.
 // ---------------------------------------------------------------------------
+
+function validQuoteEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= Date.now()/1000 + 300;
+}
+function quotePositive(value: unknown): number | null {
+  if (typeof value === 'string' && /^(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3})(?:\.\d+)?$/.test(value.trim())) value=Number(value.replace(/,/g,''));
+  return typeof value==='number' && Number.isFinite(value) && value>0 ? value : null;
+}
+function nseQuoteDate(value: unknown): string | null {
+  if (typeof value!=='string') return null;
+  const m=/^(\d{2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(value.trim());
+  if (!m) return null;
+  const month=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(m[2].toLowerCase());
+  if(month<0 || +m[4]>23 || +m[5]>59 || +m[6]>59) return null;
+  const iso=Date.UTC(+m[3],month,+m[1],+m[4],+m[5],+m[6])-IST_OFFSET_MS;
+  if (!validQuoteEpoch(iso/1000)) return null;
+  const date=istDateKeyFromEpoch(iso/1000);
+  return date===`${m[3]}-${String(month+1).padStart(2,'0')}-${m[1]}` ? date : null;
+}
+
 async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Promise<any> {
   // A short negative cache avoids immediate retries on unavailable tickers.
   const FAILURE_TTL = 15 * 1000;
@@ -797,7 +817,7 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
   const ticker = `${symbol}.NS`;
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=5d`;
   // v7 quote gives regularMarketOpen reliably (v8/chart meta sometimes omits it)
-  const v7Url = `https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(ticker)}&fields=regularMarketOpen,regularMarketPrice,regularMarketPreviousClose`;
+  const v7Url = `https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(ticker)}&fields=regularMarketOpen,regularMarketPrice,regularMarketPreviousClose,regularMarketTime,currency`;
   try {
     // PERF: the main chart fetch previously had NO timeout — the only one
     // of the (up to) 4 Yahoo calls in this handler without one. Since the
@@ -822,18 +842,18 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
     }
     const data: any = await response.value.json();
     const meta = data.chart?.result?.[0]?.meta;
-    if (!meta || typeof meta.regularMarketPrice !== 'number') {
+    if (!meta || meta.symbol !== ticker || meta.currency !== 'INR' || typeof meta.regularMarketPrice!=='number' || !quotePositive(meta.regularMarketPrice) || !validQuoteEpoch(meta.regularMarketTime)) {
       throw new Error('No live price in response (symbol likely not covered by Yahoo under this ticker)');
     }
 
     // Try to get dayOpen from v7 quote response first, fall back to chart meta
     // (v7Res is only present when includeExtras=true — see above)
-    let dayOpen: number | null = meta.regularMarketOpen != null ? Number(meta.regularMarketOpen.toFixed(2)) : null;
+    let dayOpen: number | null = quotePositive(meta.regularMarketOpen);
     try {
       if (v7Res.status === 'fulfilled' && v7Res.value && v7Res.value.ok) {
         const v7Json: any = await v7Res.value.json();
         const q7 = v7Json?.quoteResponse?.result?.[0];
-        if (q7?.regularMarketOpen != null) dayOpen = Number(q7.regularMarketOpen.toFixed(2));
+        if (q7?.symbol===ticker && q7.currency==='INR' && validQuoteEpoch(q7.regularMarketTime) && istDateKeyFromEpoch(q7.regularMarketTime)===istDateKeyFromEpoch(meta.regularMarketTime)) dayOpen = quotePositive(q7.regularMarketOpen) ?? dayOpen;
       }
     } catch (_) { /* non-fatal — use chart meta fallback */ }
 
@@ -869,26 +889,13 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
       if (typeof chartCloses[i] === 'number' && !isNaN(chartCloses[i])) validIdx.push(i);
     }
 
-    let prevClose: number;
-    const todayStr = todayIST();
-    if (validIdx.length >= 2) {
-      const lastIdx = validIdx[validIdx.length - 1];
-      const lastBarDate = chartTimestamps[lastIdx] ? istDateKeyFromEpoch(chartTimestamps[lastIdx]) : null;
-      const tradeDay = meta.regularMarketTime ? istDateKeyFromEpoch(meta.regularMarketTime) : todayStr;
-      if (lastBarDate === tradeDay) {
-        // Last bar is today's (live/in-progress) — the bar before it is the real previous close.
-        prevClose = chartCloses[validIdx[validIdx.length - 2]];
-      } else {
-        // Today hasn't printed in the daily series yet — the last bar
-        // already IS the most recently completed session's close.
-        prevClose = chartCloses[lastIdx];
-      }
-    } else {
-      prevClose = meta.regularMarketPreviousClose ?? meta.previousClose;
-    }
-    if (!Number.isFinite(prevClose) || prevClose <= 0) throw new Error('Missing prior close');
+    const quoteDate = istDateKeyFromEpoch(meta.regularMarketTime);
+    const prior = validIdx.filter(i => validQuoteEpoch(chartTimestamps[i]) && quotePositive(chartCloses[i]) && istDateKeyFromEpoch(chartTimestamps[i]) < quoteDate)
+      .sort((a,b)=>chartTimestamps[b]-chartTimestamps[a])[0];
+    const prevClose = prior===undefined ? quotePositive(meta.regularMarketPreviousClose) : chartCloses[prior];
+    if (!prevClose || !Number.isFinite(prevClose) || prevClose<=0) throw new Error('Missing prior close');
     const chg = Number((ltp - prevClose).toFixed(2));
-    const chgPct = prevClose ? Number(((chg / prevClose) * 100).toFixed(2)) : 0;
+    const chgPct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
 
     // CORRECTED: dayOpen was previously sourced only from the v7
     // /finance/quote endpoint (often rate-limited/blocked without a
@@ -909,16 +916,12 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
         const lastIdx = validIdx[validIdx.length - 1];
         const lastBarDate = chartTimestamps[lastIdx] ? istDateKeyFromEpoch(chartTimestamps[lastIdx]) : null;
         const candidateOpen = chartOpens[lastIdx];
-        if (lastBarDate === todayStr && typeof candidateOpen === 'number' && !isNaN(candidateOpen)) {
+        if (lastBarDate === quoteDate && quotePositive(candidateOpen) !== null) {
           dayOpen = Number(candidateOpen.toFixed(2));
         }
       }
     }
 
-    // Derive quote date from regularMarketTime if available (Unix timestamp)
-    const quoteDate = meta.regularMarketTime
-      ? istDateKeyFromEpoch(meta.regularMarketTime)
-      : todayStr;
 
     // Compute YTD % change: fetch ytd range in background and return separately.
     // We use 52W high/low to derive a rough 1Y anchor, but for accurate YTD we
@@ -1042,29 +1045,30 @@ async function fetchQuoteViaNseDirect(symbol: string): Promise<any | null> {
   const wk52 = priceInfo?.weekHighLow || {};
   const dayRange = priceInfo?.intraDayHighLow || {};
 
-  const ltp = priceInfo?.lastPrice != null ? Number(priceInfo.lastPrice) : null;
-  const prevClose = priceInfo?.previousClose != null ? Number(priceInfo.previousClose) : null;
-  if (ltp == null || !Number.isFinite(ltp)) return null; // nothing usable — let caller report a real failure
-
-  const effectivePrevClose = prevClose != null && Number.isFinite(prevClose) ? prevClose : ltp;
-  const chg = Number((ltp - effectivePrevClose).toFixed(2));
-  const chgPct = effectivePrevClose ? Number(((chg / effectivePrevClose) * 100).toFixed(2)) : 0;
+  const ltp = quotePositive(priceInfo?.lastPrice);
+  const prevClose = quotePositive(priceInfo?.previousClose);
+  const quoteDate = nseQuoteDate(data?.metadata?.lastUpdateTime);
+  const identifiers=[data?.info?.symbol,data?.metadata?.symbol].filter(x=>x!=null);
+  if (!identifiers.length || identifiers.some(x=>x!==symbol)) return null;
+  if (ltp===null || prevClose===null || quoteDate===null) return null;
+  const chg = Number((ltp-prevClose).toFixed(2));
+  const chgPct = Number(((ltp-prevClose)/prevClose*100).toFixed(2));
 
   const quoteResult = {
     symbol,
     name: data?.info?.companyName || symbol,
     ltp: Number(ltp.toFixed(2)),
-    prevClose: Number(effectivePrevClose.toFixed(2)),
-    dayOpen: priceInfo?.open != null ? Number(priceInfo.open) : null,
+    prevClose: Number(prevClose.toFixed(2)),
+    dayOpen: quotePositive(priceInfo?.open),
     chg,
     chgPct,
     ytdPct: null,
     oneYearPct: null,
-    quoteDate: todayIST(),
-    dayHigh: dayRange?.max != null ? Number(dayRange.max) : null,
-    dayLow: dayRange?.min != null ? Number(dayRange.min) : null,
-    fiftyTwoWeekHigh: wk52?.max != null ? Number(wk52.max) : null,
-    fiftyTwoWeekLow: wk52?.min != null ? Number(wk52.min) : null,
+    quoteDate,
+    dayHigh: quotePositive(dayRange?.max),
+    dayLow: quotePositive(dayRange?.min),
+    fiftyTwoWeekHigh: quotePositive(wk52?.max),
+    fiftyTwoWeekLow: quotePositive(wk52?.min),
     currency: 'INR',
     exchange: 'NSE',
     success: true,
@@ -1203,14 +1207,14 @@ async function fetchQuoteBatchYahoo(symbols: string[], priority:ApiPriority='hig
     // symbol alone.
     try {
       const row = bySymbol.get(symbol);
-      if (!row || !Number.isFinite(row.regularMarketPrice) || !Number.isFinite(row.regularMarketPreviousClose) || row.regularMarketPreviousClose <= 0 || row.regularMarketPrice <= 0 || !Number.isFinite(row.regularMarketTime) || row.regularMarketTime <= 0) {
+      if (!row || row.symbol!==`${symbol}.NS` || row.currency!=='INR' || !validQuoteEpoch(row.regularMarketTime) || !Number.isFinite(row.regularMarketPrice) || !Number.isFinite(row.regularMarketPreviousClose) || row.regularMarketPreviousClose <= 0 || row.regularMarketPrice <= 0 || !Number.isFinite(row.regularMarketTime) || row.regularMarketTime <= 0) {
         results[symbol] = null; // signals "needs individual fallback" to the caller
         continue;
       }
       const ltp = row.regularMarketPrice;
       const prevClose = typeof row.regularMarketPreviousClose === 'number' ? row.regularMarketPreviousClose : ltp;
       const chg = Number((ltp - prevClose).toFixed(2));
-      const chgPct = prevClose ? Number(((chg / prevClose) * 100).toFixed(2)) : 0;
+      const chgPct = Number((((ltp-prevClose) / prevClose) * 100).toFixed(2));
       const quoteDate = typeof row.regularMarketTime === 'number' && Number.isFinite(row.regularMarketTime)
         ? istDateKeyFromEpoch(row.regularMarketTime)
         : todayStr;
