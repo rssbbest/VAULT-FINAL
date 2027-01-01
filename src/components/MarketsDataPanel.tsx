@@ -6,7 +6,7 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface StockRow { symbol: string; name: string; price?: number; pct?: number; change?: number; volume?: number; value?: number; high52?: number; low52?: number; }
-interface FiiDiiDay { date: string; fii: { buy: number; sell: number; net: number }; dii: { buy: number; sell: number; net: number } }
+import type { FlowDay as FiiDiiDay } from '../utils/institutionalFlows';
 interface Sector { name: string; value: number; pct: number; advances?: number; declines?: number }
 interface DealRow { date: string; symbol: string; name: string; clientName: string; buySell: string; qty: number; price: number; value: number; remarks?: string; isNews?: boolean; url?: string }
 interface InsiderRow { symbol: string; name: string; category: string; buySell: string; qty: number; valueCr: number; date: string; isNews?: boolean; url?: string; exchange?: string }
@@ -28,9 +28,9 @@ function fmtVol(n?: number) {
   if (n >= 1000) return `${(n / 1000).toFixed(0)}K`;
   return `${n}`;
 }
-function fmtCr(n?: number) {
-  if (n == null || isNaN(n)) return '—';
-  return `${n < 0 ? '−' : ''}₹${Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
+function fmtCr(n?: number | null) {
+  if (n == null || !Number.isFinite(n)) return '—';
+  return `${n < 0 ? '−' : ''}₹${Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
 }
 function PctBadge({ pct }: { pct?: number }) {
   if (pct == null) return <span className="text-[var(--color-ink-soft)] text-[12px]">—</span>;
@@ -157,23 +157,22 @@ function TabPill({ active, onClick, children }: { active: boolean; onClick: () =
 }
 
 // ─── FII DII Bar ─────────────────────────────────────────────────────────────
-function FiiDiiCard({ data }: { data: FiiDiiDay | null }) {
+function FiiDiiCard({ data, source }: { data: FiiDiiDay | null; source?: string }) {
   if (!data) return <span className="text-[12px] text-[var(--color-ink-soft)] font-tape">No data</span>;
   const { fii, dii } = data;
-  const fiiColor = fii.net >= 0 ? 'var(--color-ledger-green)' : 'var(--color-brick)';
-  const diiColor = dii.net >= 0 ? 'var(--color-ledger-green)' : 'var(--color-brick)';
+  const colorFor = (net: number | null) => net == null || net === 0 ? 'var(--color-ink-soft)' : net > 0 ? 'var(--color-ledger-green)' : 'var(--color-brick)';
   return (
     <div className="space-y-3">
-      <div className="text-[10px] font-tape text-[var(--color-ink-soft)] font-bold">{data.date}</div>
+      <div className="text-[10px] font-tape text-[var(--color-ink-soft)] font-bold">{data.date}{source ? ` · ${source === 'nse' ? 'NSE' : source === 'trendlyne' ? 'Trendlyne (net only)' : source}` : ''}</div>
       {[
-        { label: 'FII / FPI', buy: fii.buy, sell: fii.sell, net: fii.net, color: fiiColor },
-        { label: 'DII', buy: dii.buy, sell: dii.sell, net: dii.net, color: diiColor },
+        { label: 'FII / FPI', buy: fii.buy, sell: fii.sell, net: fii.net, color: colorFor(fii.net) },
+        { label: 'DII', buy: dii.buy, sell: dii.sell, net: dii.net, color: colorFor(dii.net) },
       ].map(({ label, buy, sell, net, color }) => (
         <div key={label} className="space-y-1">
           <div className="flex justify-between items-center">
             <span className="text-[11px] font-bold font-tape text-[var(--color-ink-soft)] uppercase">{label}</span>
             <span className="text-[12px] font-black font-tape tabular-nums" style={{ color }}>
-              {net >= 0 ? '+' : ''}{fmtCr(net)}
+              {net != null && net > 0 ? '+' : ''}{fmtCr(net)}
             </span>
           </div>
           <div className="grid grid-cols-2 gap-2">
@@ -186,15 +185,15 @@ function FiiDiiCard({ data }: { data: FiiDiiDay | null }) {
               <div className="text-[12px] font-black font-tape text-[var(--color-brick)] tabular-nums">{fmtCr(sell)}</div>
             </div>
           </div>
-          {/* Net bar */}
-          <div className="h-1 rounded-full bg-[var(--color-paper)] overflow-hidden">
+          {/* Net bar requires both gross amounts and the net flow. */}
+          {net != null && buy != null && sell != null && <div className="h-1 rounded-full bg-[var(--color-paper)] overflow-hidden">
             <div className="h-full rounded-full transition-all duration-700"
               style={{
                 width: `${Math.min(Math.abs(net / Math.max(Math.abs(buy), Math.abs(sell), 1)) * 100, 100)}%`,
                 backgroundColor: color,
                 marginLeft: net < 0 ? 'auto' : undefined,
               }} />
-          </div>
+          </div>}
         </div>
       ))}
     </div>
@@ -385,7 +384,7 @@ export default function MarketsDataPanel() {
   const [moversData, setMoversData]         = useState<{ gainers: StockRow[]; losers: StockRow[]; success: boolean; source?: string } | null>(null);
   const [activeData, setActiveData]         = useState<{ byVolume: StockRow[]; byValue: StockRow[]; success: boolean } | null>(null);
   const [weekData, setWeekData]             = useState<{ highs: StockRow[]; lows: StockRow[]; success: boolean } | null>(null);
-  const [fiiData, setFiiData]               = useState<{ latest: FiiDiiDay | null; history: FiiDiiDay[]; success: boolean } | null>(null);
+  const [fiiData, setFiiData]               = useState<{ latest: FiiDiiDay | null; history: FiiDiiDay[]; success: boolean; source?: string } | null>(null);
   const [sectorData, setSectorData]         = useState<{ sectors: Sector[]; success: boolean; source?: string } | null>(null);
   const [dealsData, setDealsData]           = useState<{ block: DealRow[]; bulk: DealRow[]; success: boolean } | null>(null);
   const [insiderData, setInsiderData]       = useState<{ trades: InsiderRow[]; success: boolean } | null>(null);
@@ -587,7 +586,7 @@ export default function MarketsDataPanel() {
             <SectionHead icon={<ArrowUpCircle className="w-4 h-4" />} label="FII / DII Activity" color="#3B82F6" />
           </div>
           {!finished['fii-dii'] ? <CardSkeleton rows={2} /> : fiiData?.success ? (
-            <FiiDiiCard data={fiiData.latest} />
+            <FiiDiiCard data={fiiData.latest} source={fiiData.source} />
           ) : <Empty />}
         </div>
 

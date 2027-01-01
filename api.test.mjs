@@ -8,6 +8,10 @@ let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0;
 const chartCalls = new Map();
 globalThis.fetch = async input => {
   const url = new URL(input);
+  if (url.pathname === '/api/fiidiiTradeReact') return Response.json([
+    {category:'FII/FPI *',date:'31-Dec-2026',buyValue:'1,234.56',sellValue:'2,345.67',netValue:'-1,111.11'},
+    {category:'DII **',date:'30-Dec-2026',netValue:'500.25'}
+  ]);
   if (url.pathname === '/api/equity-stockIndices') {
     return Response.json({data:[{symbol:'NIFTY 500',pChange:99},
       ...Array.from({length:13},(_,i)=>({symbol:'EQ'+i,lastPrice:100+i,pChange:i-6}))]});
@@ -70,6 +74,12 @@ try {
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
   assert.ok(rows.every(x=>x.quote.chgPct===10));
   assert.ok(stream.includes('event: done'));
+  const flow = await (await get('market/fii-dii')).json();
+  assert.equal(flow.source,'nse');
+  assert.equal(flow.latest.date,'2026-12-31');
+  assert.deepEqual(flow.latest.fii,{buy:1234.56,sell:2345.67,net:-1111.11});
+  assert.deepEqual(flow.latest.dii,{buy:null,sell:null,net:null});
+  assert.equal(flow.history[1].dii.net,500.25);
   const movers = await (await get('market/movers')).json();
   assert.deepEqual(movers.gainers.map(x=>x.pct),[6,5,4,3,2,1]);
   assert.deepEqual(movers.losers.map(x=>x.pct),[-6,-5,-4,-3,-2,-1]);
