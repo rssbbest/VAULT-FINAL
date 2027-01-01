@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 const request = globalThis.fetch;
 const now = Math.floor(Date.now()/1000);
 const tickers = ['M&M','TCS','INFY', ...Array.from({length:20},(_,i)=>'TEST'+i)];
@@ -143,5 +144,9 @@ try {
   assert.ok(peakCharts<=6 && peakCharts>1);
   assert.ok(bulkFailures>0 && bulkFailures<=3);
   console.log('Compiled API fixtures passed. Peak chart requests:',peakCharts);
+  for (const mode of ['401','429']) {
+    const result=spawnSync(process.execPath,['fallback.test.mjs',mode],{stdio:'inherit',timeout:60000});
+    assert.equal(result.status,0,'provider outage '+mode);
+  }
   process.exit(0);
 } catch (error) { console.error(error); process.exit(1); }

@@ -1103,8 +1103,9 @@ async function fetchQuoteViaNseDirect(symbol: string): Promise<any | null> {
 // ---------------------------------------------------------------------------
 const YAHOO_QUOTE_BATCH_SIZE = 30;
 let bulkRetryAt = 0;
+let marketChartRetryAt = 0;
 
-async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, any | null>> {
+async function fetchQuoteBatchYahoo(symbols: string[], priority:ApiPriority='high',deadline=Infinity): Promise<Record<string, any | null>> {
   const results: Record<string, any | null> = {};
   if (symbols.length === 0) return results;
 
@@ -1125,7 +1126,7 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
   // snapshot) — Yahoo decodes the query param server-side, so the encoded
   // commas (%2C) and encoded ampersands (%26) round-trip correctly.
   const tickers = encodeURIComponent(symbols.map(s => `${s}.NS`).join(','));
-  const fields = 'regularMarketPrice,regularMarketPreviousClose,regularMarketDayHigh,regularMarketDayLow,regularMarketOpen,regularMarketTime,longName,fiftyTwoWeekHigh,fiftyTwoWeekLow,currency';
+  const fields = 'regularMarketPrice,regularMarketPreviousClose,regularMarketDayHigh,regularMarketDayLow,regularMarketOpen,regularMarketTime,longName,fiftyTwoWeekHigh,fiftyTwoWeekLow,regularMarketVolume,currency';
 
   // FIX: this was the actual reason batching still "stalled after 30" the
   // same way per-symbol fetching did — v7/finance/quote is in the SAME
@@ -1141,10 +1142,11 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
   async function tryFetch(auth: { cookie: string; crumb: string } | null): Promise<Response> {
     const base = `https://query2.finance.yahoo.com/v7/finance/quote?symbols=${tickers}&fields=${fields}`;
     const url = auth ? `${base}&crumb=${encodeURIComponent(auth.crumb)}` : base;
-    const response = await scheduleExternalApiCall(() => fetch(url, {
-      headers: auth ? { ...BROWSER_HEADERS, Cookie: auth.cookie } : BROWSER_HEADERS,
-      signal: AbortSignal.timeout(10000),
-    }), 'high');
+    const response = await scheduleExternalApiCall(() => {
+      if (Date.now() >= deadline) throw new Error('Market bulk deadline');
+      return fetch(url, {headers: auth ? { ...BROWSER_HEADERS, Cookie: auth.cookie } : BROWSER_HEADERS,
+        signal:AbortSignal.timeout(Math.max(1,Math.min(10000,deadline-Date.now()))) });
+    }, priority);
     if (!response.ok) {
       const err: any = new Error(`batch quote status ${response.status}`);
       err.status = response.status;
@@ -1154,7 +1156,7 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
   }
 
   const bySymbol = new Map<string, any>();
-  if (Date.now() < bulkRetryAt) return results;
+  if (Date.now() < bulkRetryAt || Date.now() >= deadline) return results;
   try {
     const response = await tryFetch(await getYahooCrumb());
     const data: any = await response.json();
@@ -1171,6 +1173,7 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
     // (hang), or something else, instead of guessing at the cause again.
     if ([401,403,429].includes(err.status)) {
       bulkRetryAt = Date.now() + 120000;
+      if (err.status === 429) marketChartRetryAt=bulkRetryAt;
       if (err.status === 401) yahooCrumbFetchedAt = 0;
     }
     console.warn(
@@ -1199,7 +1202,7 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
     // symbol alone.
     try {
       const row = bySymbol.get(symbol);
-      if (!row || !Number.isFinite(row.regularMarketPrice) || !Number.isFinite(row.regularMarketPreviousClose) || row.regularMarketPreviousClose <= 0 || !Number.isFinite(row.regularMarketTime)) {
+      if (!row || !Number.isFinite(row.regularMarketPrice) || !Number.isFinite(row.regularMarketPreviousClose) || row.regularMarketPreviousClose <= 0 || row.regularMarketPrice <= 0 || !Number.isFinite(row.regularMarketTime) || row.regularMarketTime <= 0) {
         results[symbol] = null; // signals "needs individual fallback" to the caller
         continue;
       }
@@ -1222,6 +1225,7 @@ async function fetchQuoteBatchYahoo(symbols: string[]): Promise<Record<string, a
         ytdPct: null,
         oneYearPct: null,
         quoteDate,
+        volume: Number.isFinite(row.regularMarketVolume) && row.regularMarketVolume >= 0 ? row.regularMarketVolume : null,
         dayHigh: row.regularMarketDayHigh ?? null,
         dayLow: row.regularMarketDayLow ?? null,
         fiftyTwoWeekHigh: row.fiftyTwoWeekHigh ?? null,
@@ -4358,7 +4362,7 @@ function resolveLivePriceAndPrevClose(
 ): { price: number; prev: number } | null {
   const validIdx: number[] = [];
   for (let i = 0; i < closes.length; i++) {
-    if (typeof closes[i] === 'number' && !isNaN(closes[i])) validIdx.push(i);
+    if (Number.isFinite(closes[i]) && closes[i] > 0 && Number.isFinite(timestamps[i]) && timestamps[i] > 0) validIdx.push(i);
   }
   if (validIdx.length === 0) return null;
 
@@ -4378,168 +4382,71 @@ function resolveLivePriceAndPrevClose(
   return { price: liveMetaPrice, prev: closes[lastIdx] };
 }
 
-async function fetchOneYahooSymbol(rawSym: string): Promise<any | null> {
+// Fallback must not launch hundreds of requests when an upstream denies bulk access.
+const MARKET_FALLBACK_BUDGET_MS = 20000;
+const MARKET_CHART_FALLBACK_LIMIT = 24;
+async function beforeDeadline<T>(task:Promise<T>,deadline:number):Promise<T|null> {
+  let timer:ReturnType<typeof setTimeout>|undefined;
   try {
-    const sym = decodeURIComponent(rawSym);
-    const ticker = sym.includes('.NS') ? sym : `${sym}.NS`;
-    const encoded = encodeURIComponent(ticker);
-    const r = await fetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encoded}?interval=1d&range=5d`,
-      { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(6000) }
-    );
-    if (!r.ok) return null;
-    const json: any = await r.json();
-    const result = json?.chart?.result?.[0];
-    const meta = result?.meta;
-    if (!meta || typeof meta.regularMarketPrice !== 'number') return null;
-
-    const quotes = result?.indicators?.quote?.[0];
-    const closeSeries: number[] = safeArray(quotes?.close);
-    const timestamps: number[] = safeArray(result?.timestamp);
-    const resolved = resolveLivePriceAndPrevClose(timestamps, closeSeries, meta.regularMarketPrice, meta.regularMarketTime);
-
-    const price = resolved ? resolved.price : meta.regularMarketPrice;
-    const prev = resolved ? resolved.prev : (meta.regularMarketPreviousClose ?? meta.previousClose);
-    if (!Number.isFinite(prev) || prev <= 0) return null;
-    const pct = prev ? Number(((price - prev) / prev * 100).toFixed(2)) : 0;
-
-    const baseSym = sym.replace(/\.NS$/, '').replace('%26', '&');
-
-    // FIXED: prefer meta.regularMarketVolume (always present in meta, even on
-    // weekends/holidays) over the chart's last candle volume (often null/stale
-    // for NSE when market is closed). Fall back to chart volume only if meta
-    // volume is missing.
-    const metaVolume = meta.regularMarketVolume ?? null;
-    const chartVolumes: number[] = safeArray(quotes?.volume);
-    const chartVolume = chartVolumes.length > 0 ? (chartVolumes[chartVolumes.length - 1] ?? null) : null;
-    const volume = (metaVolume && metaVolume > 0) ? metaVolume : chartVolume;
-
-    return {
-      symbol: baseSym,
-      name: meta.shortName || baseSym,
-      price: Number(price.toFixed(2)),
-      pct,
-      change: Number((price - prev).toFixed(2)),
-      high52: meta.fiftyTwoWeekHigh ?? null,
-      low52:  meta.fiftyTwoWeekLow  ?? null,
-      volume,
-      value: null,
-    };
-  } catch { return null; }
+    return await Promise.race([task,new Promise<null>(resolve=>{timer=setTimeout(()=>resolve(null),Math.max(0,deadline-Date.now()));})]);
+  } finally {clearTimeout(timer);}
 }
-
-async function fetchYahooUniverse(): Promise<any[]> {
-  if (yahooUniverseCache && Date.now() - yahooUniverseCache.fetchedAt < YAHOO_UNIVERSE_TTL && yahooUniverseCache.dateIST === todayIST()) {
-    return yahooUniverseCache.data;
-  }
+async function fetchOneYahooSymbol(symbol:string,deadline:number):Promise<any|null> {
+  try {
+    const ticker=symbol+'.NS';
+    const r=await scheduleExternalApiCall(()=>{
+      if(Date.now()>=deadline || Date.now()<marketChartRetryAt) throw new Error('Market fallback deadline or cooldown');
+      return fetch('https://query1.finance.yahoo.com/v8/finance/chart/'+encodeURIComponent(ticker)+'?interval=1d&range=5d',
+        {headers:BROWSER_HEADERS,signal:AbortSignal.timeout(Math.max(1,Math.min(6000,deadline-Date.now())))});
+    },'low');
+    if ([401,403,429].includes(r.status)) marketChartRetryAt=Date.now()+120000;
+    if (!r.ok) return null;
+    const result=(await r.json())?.chart?.result?.[0],meta=result?.meta;
+    if(!meta || meta.symbol!==ticker || meta.currency!=='INR' || !Number.isFinite(meta.regularMarketPrice) || meta.regularMarketPrice<=0 || !Number.isFinite(meta.regularMarketTime) || meta.regularMarketTime<=0) return null;
+    const q=result.indicators?.quote?.[0], ts=safeArray(result.timestamp);
+    const resolved=resolveLivePriceAndPrevClose(ts,safeArray(q?.close),meta.regularMarketPrice,meta.regularMarketTime);
+    const price=resolved?.price ?? meta.regularMarketPrice,prev=resolved?.prev ?? meta.regularMarketPreviousClose;
+    if(!Number.isFinite(price)||price<=0||!Number.isFinite(prev)||prev<=0) return null;
+    const volume=Number.isFinite(meta.regularMarketVolume)&&meta.regularMarketVolume>=0?meta.regularMarketVolume:null;
+    return {symbol,name:meta.shortName||symbol,price,pct:(price/prev-1)*100,change:price-prev,
+      high52:meta.fiftyTwoWeekHigh??null,low52:meta.fiftyTwoWeekLow??null,volume,value:null,quoteDate:istDateKeyFromEpoch(meta.regularMarketTime)};
+  } catch {return null;}
+}
+async function fetchYahooUniverse():Promise<any[]> {
+  if (yahooUniverseCache && Date.now()-yahooUniverseCache.fetchedAt<YAHOO_UNIVERSE_TTL && yahooUniverseCache.dateIST===todayIST()) return yahooUniverseCache.data;
   if (yahooUniversePromise) return yahooUniversePromise;
-
-  // Keep the NIFTY 500 list fresh (fire-and-forget, like equity-master) and
-  // make sure we have at least *a* list before batching — on cold boot the
-  // background fetch kicked off at module load may not have landed yet.
   ensureNifty500Fresh();
-  const symbolList = nifty500Symbols.length > 0 ? nifty500Symbols : await fetchNifty500List();
-
-  yahooUniversePromise = (async () => {
-    // STRATEGY: Yahoo Finance v6/quote endpoint — batches up to 50 symbols per call,
-    // no crumb needed, returns all market data fields in one fast request.
-    // v8/chart is kept as item-level fallback only.
-    const fetchYahooBatchQuote = async (symbols: string[]): Promise<{ rows: any[]; httpError: boolean }> => {
-      try {
-        // Build comma-separated tickers, URL-encoded
-        const tickers = encodeURIComponent(symbols.map(s => `${decodeURIComponent(s)}.NS`).join(','));
-        const url = `https://query1.finance.yahoo.com/v6/finance/quote?symbols=${tickers}`;
-        const r = await fetch(url, {
-          headers: {
-            ...BROWSER_HEADERS,
-            'Accept': 'application/json',
-            'Referer': 'https://finance.yahoo.com/',
-          },
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!r.ok) {
-          console.warn(`[yahoo-v6-batch] HTTP ${r.status}`);
-          return { rows: [], httpError: true };
-        }
-        const json: any = await r.json();
-        const quotes: any[] = json?.quoteResponse?.result ?? [];
-        const rows = quotes.map((q: any) => {
-          const price = q.regularMarketPrice ?? 0;
-          const prev  = q.regularMarketPreviousClose ?? price;
-          const volume = q.regularMarketVolume ?? null;
-          const sym = (q.symbol ?? '').replace(/\.NS$/, '');
-          return {
-            symbol: sym,
-            name: q.shortName || sym,
-            price: Number(price.toFixed(2)),
-            pct: Number.isFinite(q.regularMarketChangePercent) ? q.regularMarketChangePercent : Number.isFinite(prev) && prev > 0 && q.regularMarketPreviousClose != null ? (price / prev - 1)*100 : null,
-            change: Number.isFinite(q.regularMarketChange) ? q.regularMarketChange : Number.isFinite(prev) && prev > 0 && q.regularMarketPreviousClose != null ? price-prev : null,
-            high52: q.fiftyTwoWeekHigh ?? null,
-            low52:  q.fiftyTwoWeekLow  ?? null,
-            volume,
-            value: null,
-          };
-        }).filter((s: any) => s.price > 0 && Number.isFinite(s.pct));
-        return { rows, httpError: false };
-      } catch (e: any) {
-        console.warn('[yahoo-v6-batch] failed:', e.message);
-        return { rows: [], httpError: true };
+  const symbolList=[...new Set(nifty500Symbols.map(sym=>{try{return decodeURIComponent(sym).replace(/\.NS$/,'');}catch{return '';}}).filter(sym=>/^[A-Z0-9&._-]{1,32}$/.test(sym)))].slice(0,550);
+  yahooUniversePromise=(async()=>{
+    const deadline=Date.now()+MARKET_FALLBACK_BUDGET_MS;
+    const bySymbol=new Map<string,any>();
+    // Use the same authenticated bulk endpoint as watchlists, at low priority.
+    for(let i=0;i<symbolList.length && Date.now()<deadline && Date.now()>=bulkRetryAt;i+=50) {
+      const batch=symbolList.slice(i,i+50);
+      const fetched=await beforeDeadline(fetchQuoteBatchYahoo(batch,'low',deadline),deadline);
+      if(!fetched) break;
+      for(const symbol of batch) {
+        const q=fetched[symbol];
+        if(!q?.success || q.currency!=='INR' || !Number.isFinite(q.ltp)||q.ltp<=0||!Number.isFinite(q.prevClose)||q.prevClose<=0||!q.quoteDate) continue;
+        bySymbol.set(symbol,{symbol,name:q.name||symbol,price:q.ltp,pct:(q.ltp/q.prevClose-1)*100,change:q.ltp-q.prevClose,
+          volume:q.volume??null,value:null,high52:q.fiftyTwoWeekHigh??null,low52:q.fiftyTwoWeekLow??null,quoteDate:q.quoteDate});
       }
-    };
-
-    // Fetch all symbols via v6 batch (50 per call) — fast and no auth needed.
-    // BUT: v6 is currently returning a hard 404 on every batch (confirmed in
-    // logs — not a per-batch fluke, the endpoint itself is down/blocked). The
-    // old loop kept calling it for all 10 batches regardless, each with up to
-    // a 15s timeout, before ever falling back to v8 — up to ~2.5 minutes of
-    // pure waste on a day v6 is dead, which is exactly the kind of "movers
-    // take forever to load" delay reported. Now: if the FIRST batch comes
-    // back as a definite HTTP error (not just an empty/short result), we
-    // stop calling v6 immediately and go straight to the v8 fallback below
-    // instead of repeating the same failure 9 more times.
-    const BATCH_V7 = 50;
-    const allBatchResults: any[] = [];
-    let v6Dead = false;
-    for (let i = 0; i < symbolList.length; i += BATCH_V7) {
-      if (v6Dead) break;
-      if (i > 0) await delay(200);
-      const batch = symbolList.slice(i, i + BATCH_V7);
-      const { rows, httpError } = await fetchYahooBatchQuote(batch);
-      if (httpError && allBatchResults.length === 0) {
-        console.warn('[yahoo-v6-batch] first batch hard-failed — treating v6 as down for this cycle, skipping remaining batches');
-        v6Dead = true;
-        break;
-      }
-      allBatchResults.push(...rows);
+      if(!Object.values(fetched).some(q=>q?.success)) break;
     }
-
-    if (allBatchResults.length >= 30) {
-      console.log(`[yahoo-universe] v6 batch fetched ${allBatchResults.length} symbols`);
-      yahooUniverseCache = { data: allBatchResults, fetchedAt: Date.now(), dateIST: todayIST() };
-      return allBatchResults;
+    // On a failed or partial bulk response, only a small bounded sample may use charts.
+    // The shared low-priority scheduler protects watchlists and stock detail requests.
+    const missing=symbolList.filter(sym=>!bySymbol.has(sym)).slice(0,MARKET_CHART_FALLBACK_LIMIT);
+    for(let i=0;i<missing.length&&Date.now()<deadline&&Date.now()>=marketChartRetryAt;i+=4) {
+      const rows=await beforeDeadline(Promise.all(missing.slice(i,i+4).map(sym=>fetchOneYahooSymbol(sym,deadline))),deadline);
+      if(!rows) break;
+      for(const row of rows) if(row) bySymbol.set(row.symbol,row);
     }
-
-    // v7 failed or returned too little — fall back to v8/chart individual calls
-    console.warn(`[yahoo-universe] v6 returned only ${allBatchResults.length}, falling back to v8/chart`);
-    const BATCH = 15;
-    const all: any[] = [...allBatchResults];
-    const alreadyFetched = new Set(all.map(s => s.symbol));
-    for (let i = 0; i < symbolList.length; i += BATCH) {
-      if (i > 0) await delay(400);
-      const batch = symbolList.slice(i, i + BATCH).filter(s => !alreadyFetched.has(decodeURIComponent(s).replace(/\.NS$/, '')));
-      if (batch.length === 0) continue;
-      const results = await Promise.allSettled(batch.map(s => fetchOneYahooSymbol(s)));
-      for (const r of results) {
-        if (r.status === 'fulfilled' && r.value) all.push(r.value);
-      }
-    }
-    console.log(`[yahoo-universe] v8 fallback fetched ${all.length} symbols total`);
-    if (all.length > 0) yahooUniverseCache = { data: all, fetchedAt: Date.now(), dateIST: todayIST() };
-    return all;
+    const data=[...bySymbol.values()];
+    if(data.length) yahooUniverseCache={data,fetchedAt:Date.now(),dateIST:todayIST()};
+    console.log('[yahoo-universe] bounded fallback returned '+data.length+'/'+symbolList.length+' symbols');
+    return data;
   })();
-
-  try { return await yahooUniversePromise; }
-  finally { yahooUniversePromise = null; }
+  try{return await yahooUniversePromise;} finally {yahooUniversePromise=null;}
 }
 
 // ---------------------------------------------------------------------------
@@ -4595,7 +4502,7 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
     // SOURCE 2: Yahoo Finance batch (reliable fallback when NSE is down)
     try {
       const stocks = await fetchYahooUniverse();
-      if (stocks.length >= 5) {
+      if (stocks.length > 0) {
         // Same logic as the NSE branch above: rank by pct, never filter on
         // sign first, so a flat/closed session still shows real top/bottom
         // performers instead of an empty list.
@@ -4622,21 +4529,21 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
 
 // Cross-sectional scanner shares the same in-flight, cached NSE universe as Market Pulse.
 app.get('/api/market/scan', async (_req,res) => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const rows = await Promise.race([fetchNseUniverse(),new Promise<never>((_,reject) => {
-      timer = setTimeout(()=>reject(new Error('NSE scanner deadline')),12000);
-    })]);
-    const stocks = normalizeScanRows(rows);
-    const universe = universeCache?.indexUsed ?? 'Unknown';
-    const expected = Number(universe.match(/\d+$/)?.[0]) || null;
-    if (!stocks.length) throw new Error('No valid NSE equities');
-    res.json({success:true,source:'NSE',universe,expected,count:stocks.length,
-      partial:expected === null || stocks.length < expected || universe !== 'NIFTY 500',
-      fetchedAt:new Date(universeCache?.fetchedAt ?? Date.now()).toISOString(),stocks});
+    const snap=await getMarketSnapshot();
+    const source=snap.source==='nse-live'?'NSE':'Yahoo fallback';
+    const universe=snap.universe ?? 'Unknown';
+    const expected=source==='NSE'?Number(universe.match(/\d+$/)?.[0])||null:500;
+    const stocks=snap.source==='nse-live'?snap.stocks:normalizeScanRows(snap.stocks.map(row=>({
+      symbol:row.symbol,meta:{companyName:row.name},lastPrice:row.price,pChange:row.pct,change:row.change,
+      totalTradedVolume:row.volume,yearHigh:row.high52,yearLow:row.low52
+    })));
+    if(!stocks.length) throw new Error('No usable equity snapshot');
+    res.json({success:true,source,universe,expected,count:stocks.length,partial:source!=='NSE'||expected===null||stocks.length<expected||universe!=='NIFTY 500',
+      fetchedAt:snap.fetchedAt,stocks});
   } catch {
-    res.status(503).json({success:false, error:'NSE universe is temporarily unavailable. Retry shortly.', stocks:[]});
-  } finally { clearTimeout(timer); }
+    res.status(503).json({success:false,error:'Market universe is temporarily unavailable. Retry shortly.',stocks:[]});
+  }
 });
 
 // Derive response data identically in HTTP handlers and background warming.

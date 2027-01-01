@@ -31,9 +31,9 @@ export default function MarketScanner({watchlist,onSelect}:{watchlist:string[];o
     setLoading(true); setError('');
     (async()=>{
       try {
-        const r=await fetch('/api/market/scan',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(18000)])});
+        const r=await fetch('/api/market/scan',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(40000)])});
         const data=await r.json();
-        if (!r.ok || !data.success || !Array.isArray(data.stocks)) throw new Error(data.error || 'NSE universe is temporarily unavailable.');
+        if (!r.ok || !data.success || !Array.isArray(data.stocks)) throw new Error(data.error || 'Market universe is temporarily unavailable.');
         if (!controller.signal.aborted) setPayload(data);
       } catch(e) {if(!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Unable to load the scanner.');}
       finally {if(!controller.signal.aborted) setLoading(false);}
@@ -93,7 +93,7 @@ export default function MarketScanner({watchlist,onSelect}:{watchlist:string[];o
         <span>Page {current+1} of {pages}</span>
         <button aria-label="Next page" disabled={current+1>=pages} onClick={()=>setPage(current+1)} className="p-1 disabled:opacity-30"><ChevronRight className="w-4 h-4"/></button>
       </div>
-      <p className="text-[10px] text-[var(--color-ink-soft)]">Exchange snapshot; fetch time is not trade time. Missing metrics are not estimated. Only returned constituents are screened.</p>
+      <p className="text-[10px] text-[var(--color-ink-soft)]">Provider snapshot; fetch time is not trade time. Missing metrics are not estimated. Only returned constituents are screened.</p>
     </>}
   </section>;
 }
