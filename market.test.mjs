@@ -28,3 +28,28 @@ assert.equal(sample(15).stochasticD,null);
 assert.equal(sample(16).stochasticK,88.24);
 assert.equal(sample(16).stochasticD,88.24);
 console.log('21 market assertions passed');
+
+import { parseCrore, flowDate, normalizeNseFlows, normalizeTrendlyneFlows } from './src/utils/institutionalFlows.ts';
+assert.equal(parseCrore('1,23,456.78'),123456.78);
+assert.equal(parseCrore('−4,110.60'),-4110.60);
+assert.equal(parseCrore('0'),0);
+for (const invalid of ['','12xyz','1,2','—',null,Infinity]) assert.equal(parseCrore(invalid),null);
+assert.equal(flowDate('31-dec-2026'),'2026-12-31');
+assert.equal(flowDate('31-Feb-2026'),null);
+const flows = normalizeNseFlows([
+  {category:'DII **',date:'31-12-2026',buyValue:'5,000.50',sellValue:'3,000.25'},
+  {category:'FII/FPI *',date:'31-Dec-2026',buyValue:'4,000',sellValue:'5,500.50',netValue:'-1,500.50'},
+  {category:'FII',date:'30-Dec-2026',netValue:'0'},
+  {category:'unknown',date:'2027-01-01',netValue:'900'},
+  {category:'DII',date:'2027-01-01',netValue:'—'}
+]);
+assert.deepEqual(flows,[
+  {date:'2026-12-31',fii:{buy:4000,sell:5500.5,net:-1500.5},dii:{buy:5000.5,sell:3000.25,net:2000.25}},
+  {date:'2026-12-30',fii:{buy:null,sell:null,net:0},dii:{buy:null,sell:null,net:null}}
+]);
+const fallback = normalizeTrendlyneFlows('FII were net sellers of ₹4,110.60 Cr in the cash segment on 31 Dec 2026 DII were net buyers of ₹6748.13 Cr in the cash segment on 30 Dec 2026');
+assert.deepEqual(fallback,[
+  {date:'2026-12-31',fii:{buy:null,sell:null,net:-4110.6},dii:{buy:null,sell:null,net:null}},
+  {date:'2026-12-30',fii:{buy:null,sell:null,net:null},dii:{buy:null,sell:null,net:6748.13}}
+]);
+console.log('Institutional flow regression assertions passed');

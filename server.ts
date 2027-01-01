@@ -1,4 +1,5 @@
 import { startDate } from './src/utils/window';
+import { normalizeNseFlows, normalizeTrendlyneFlows } from './src/utils/institutionalFlows';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
@@ -4805,42 +4806,9 @@ app.get('/api/market/fii-dii', async (_req, res) => {
   if (cached) return res.json(cached);
   try {
     const data: any = await fetchNsePath('/api/fiidiiTradeReact');
-    const rows: any[] = Array.isArray(data) ? data : (data?.data || []);
-    if (rows.length === 0) throw new Error('NSE fiidiiTradeReact returned no rows');
-
-    const num = (v: any) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
-    const byDate = new Map<string, { date: string; fii: any; dii: any }>();
-    for (const r of rows) {
-      const date = r.date ?? r.DATE ?? '';
-      if (!date) continue;
-      const cat = (r.category ?? r.CATEGORY ?? '').toString().toUpperCase();
-      if (!byDate.has(date)) {
-        byDate.set(date, { date, fii: { buy: 0, sell: 0, net: 0 }, dii: { buy: 0, sell: 0, net: 0 } });
-      }
-      const entry = byDate.get(date)!;
-      const bucket = {
-        buy: num(r.buyValue ?? r.buy_value ?? r.BUY_VALUE),
-        sell: num(r.sellValue ?? r.sell_value ?? r.SELL_VALUE),
-        net: num(r.netValue ?? r.net_value ?? r.NET_VALUE),
-      };
-      if (cat.includes('FII') || cat.includes('FPI')) entry.fii = bucket;
-      else if (cat.includes('DII')) entry.dii = bucket;
-    }
-    // Parse dates and sort newest-first robustly
-    const parseFiiDate = (d: string): number => {
-      const months: Record<string,number> = {Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11};
-      const p = d.split('-');
-      if (p.length === 3) {
-        if (isNaN(Number(p[1]))) return new Date(Number(p[2]), months[p[1]] ?? 0, Number(p[0])).getTime();
-        if (p[0].length === 4) return new Date(Number(p[0]), Number(p[1])-1, Number(p[2])).getTime();
-        return new Date(Number(p[2]), Number(p[1])-1, Number(p[0])).getTime();
-      }
-      return new Date(d).getTime();
-    };
-    const sorted = Array.from(byDate.values()).sort((a, b) => parseFiiDate(b.date) - parseFiiDate(a.date));
-    const recent = sorted.slice(0, 10); // up to 10 trading days
-    const latest = recent[0] || null;
-    const result = { latest, history: recent, success: recent.length > 0 };
+    const recent = normalizeNseFlows(data);
+    if (!recent.length) throw new Error('NSE returned no valid institutional flow rows');
+    const result = { latest: recent[0], history: recent, success: true, source: 'nse' };
     if (result.success) cacheSet('market-fii-dii', result);
     res.json(result);
   } catch (e: any) {
@@ -4851,14 +4819,9 @@ app.get('/api/market/fii-dii', async (_req, res) => {
     // number beats a blank card.
     console.error('[market/fii-dii]', e.message);
     try {
-      const tl = await fetchTrendlyneFiiDii();
-      if (tl) {
-        const latest = {
-          date: tl.date,
-          fii: { buy: 0, sell: 0, net: tl.fii },
-          dii: { buy: 0, sell: 0, net: tl.dii },
-        };
-        const result = { latest, history: [latest], success: true, source: 'trendlyne', note: 'Only latest day available from this fallback source' };
+      const history = await fetchTrendlyneFiiDii();
+      if (history.length) {
+        const result = { latest: history[0], history, success: true, source: 'trendlyne', note: 'Net flows only; buy and sell amounts unavailable' };
         cacheSet('market-fii-dii', result);
         return res.json(result);
       }
@@ -5156,19 +5119,9 @@ async function fetchTrendlyneBulkBlockDeals(): Promise<{ block: any[]; bulk: any
 // net FII and net DII cash-segment figures, e.g.:
 //   "FII were net sellers of ₹-4110.60 Cr in the cash segment on 08 May 2026"
 //   "DII were net buyers of ₹6748.13 Cr in the cash segment on 08 May 2026"
-async function fetchTrendlyneFiiDii(): Promise<{ date: string; fii: number; dii: number } | null> {
+async function fetchTrendlyneFiiDii() {
   const html = await tlFetchHtml('https://trendlyne.com/macro-data/fii-dii/latest/');
-  if (!html) return null;
-  const text = tlStripTags(html);
-  const fiiMatch = text.match(/FII were net (?:buyers|sellers) of ₹?(-?[\d,.]+)\s*Cr in the cash segment on ([\d]{1,2}\s+\w+\s+\d{4})/i);
-  const diiMatch = text.match(/DII were net (?:buyers|sellers) of ₹?(-?[\d,.]+)\s*Cr in the cash segment on ([\d]{1,2}\s+\w+\s+\d{4})/i);
-  if (!fiiMatch && !diiMatch) return null;
-  const num = (s: string) => { const n = parseFloat((s || '').replace(/,/g, '')); return isNaN(n) ? 0 : n; };
-  return {
-    date: (fiiMatch?.[2] || diiMatch?.[2] || ''),
-    fii: fiiMatch ? num(fiiMatch[1]) : 0,
-    dii: diiMatch ? num(diiMatch[1]) : 0,
-  };
+  return html ? normalizeTrendlyneFlows(tlStripTags(html)) : [];
 }
 
 // ---------------------------------------------------------------------------
