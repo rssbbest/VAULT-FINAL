@@ -1,3 +1,4 @@
+import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
 import { normalizeNseFlows, normalizeTrendlyneFlows, parseCrore as parseFinancialNumber } from './src/utils/institutionalFlows';
 import express from 'express';
@@ -4102,20 +4103,6 @@ const UNIVERSE_INDEX_CANDIDATES = ['NIFTY 500', 'NIFTY 200', 'NIFTY 100', 'NIFTY
 // In-flight lock — only one fetch at a time, all callers share the same promise
 let universeFetchPromise: Promise<any[]> | null = null;
 
-function mapUniverseRow(s: any) {
-  return {
-    symbol: s.symbol,
-    name: s.meta?.companyName || s.symbol,
-    price: s.lastPrice ?? s.ltp,
-    change: s.change,
-    pct: s.pChange ?? s.perChange,
-    volume: s.totalTradedVolume ?? s.tradedQuantity,
-    value: s.totalTradedValue ?? s.turnover,
-    high52: s.yearHigh,
-    low52: s.yearLow,
-  };
-}
-
 // Safe array check - NSE sometimes returns object instead of array in data field
 function safeArray(val: any): any[] {
   if (Array.isArray(val)) return val;
@@ -4135,7 +4122,7 @@ async function fetchNseUniverse(): Promise<any[]> {
         const data: any = await fetchNsePath(`/api/equity-stockIndices?index=${encodeURIComponent(indexValue)}`);
         // CRITICAL: always verify data is an array before using it
         const rows: any[] = safeArray(data?.data);
-        if (rows.length < 5) { lastErr = new Error(`too few rows (${rows.length}) for ${indexValue}`); continue; }
+        if (normalizeScanRows(rows).length < 5) { lastErr = new Error(`too few rows (${rows.length}) for ${indexValue}`); continue; }
         universeCache = { data: rows, fetchedAt: Date.now(), indexUsed: indexValue, dateIST: todayIST() };
         console.log(`[nse-universe] loaded ${rows.length} rows via ${indexValue}`);
         return rows;
@@ -4436,7 +4423,7 @@ async function fetchOneYahooSymbol(rawSym: string): Promise<any | null> {
       high52: meta.fiftyTwoWeekHigh ?? null,
       low52:  meta.fiftyTwoWeekLow  ?? null,
       volume,
-      value: volume && price ? Math.round(volume * price) : null,
+      value: null,
     };
   } catch { return null; }
 }
@@ -4485,14 +4472,14 @@ async function fetchYahooUniverse(): Promise<any[]> {
             symbol: sym,
             name: q.shortName || sym,
             price: Number(price.toFixed(2)),
-            pct: Number((q.regularMarketChangePercent ?? 0).toFixed(2)),
-            change: Number((q.regularMarketChange ?? 0).toFixed(2)),
+            pct: Number.isFinite(q.regularMarketChangePercent) ? q.regularMarketChangePercent : Number.isFinite(prev) && prev > 0 && q.regularMarketPreviousClose != null ? (price / prev - 1)*100 : null,
+            change: Number.isFinite(q.regularMarketChange) ? q.regularMarketChange : Number.isFinite(prev) && prev > 0 && q.regularMarketPreviousClose != null ? price-prev : null,
             high52: q.fiftyTwoWeekHigh ?? null,
             low52:  q.fiftyTwoWeekLow  ?? null,
             volume,
-            value: volume && price ? Math.round(volume * price) : null,
+            value: null,
           };
-        }).filter((s: any) => s.price > 0);
+        }).filter((s: any) => s.price > 0 && Number.isFinite(s.pct));
         return { rows, httpError: false };
       } catch (e: any) {
         console.warn('[yahoo-v6-batch] failed:', e.message);
@@ -4565,6 +4552,9 @@ interface MarketSnapshot {
   active:  any[];
   stocks:  any[];
   source:  string;
+  universe?: string;
+  count?: number;
+  fetchedAt?: string;
 }
 
 let snapshotCache: { data: MarketSnapshot; fetchedAt: number; dateIST: string } | null = null;
@@ -4582,7 +4572,7 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
     try {
       const rows = await Promise.race([fetchNseUniverse(),new Promise<never>((_,reject) =>
         setTimeout(()=>reject(new Error('NSE snapshot deadline')),5000))]);
-      const stocks = rows.map(mapUniverseRow).filter(s => s.symbol && !UNIVERSE_INDEX_CANDIDATES.includes(s.symbol) && Number.isFinite(s.pct));
+      const stocks = normalizeScanRows(rows);
       if (stocks.length >= 10) {
         // Rank by pct rather than filtering on sign first. On a flat/closed
         // session pct can be 0 (or very near it) for almost every stock —
@@ -4591,10 +4581,10 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
         // top/bottom N by pct so the panel shows the prior session's actual
         // best/worst performers instead of going blank.
         const byPctDesc = [...stocks].sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0));
-        const gainers = byPctDesc.filter(r => r.pct > 0).slice(0, 20);
-        const losers  = byPctDesc.filter(r => r.pct < 0).reverse().slice(0, 20);
+        const gainers = byPctDesc.filter(r => r.pct != null && r.pct > 0).slice(0, 20);
+        const losers  = byPctDesc.filter(r => r.pct != null && r.pct < 0).reverse().slice(0, 20);
         const active  = [...stocks].sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
-        const snap = { gainers, losers, active, stocks, source: 'nse-live' };
+        const snap = { gainers, losers, active, stocks, source: 'nse-live', universe: universeCache?.indexUsed, count: stocks.length, fetchedAt: new Date(universeCache?.fetchedAt ?? Date.now()).toISOString() };
         snapshotCache = { data: snap, fetchedAt: Date.now(), dateIST: todayIST() };
         return snap;
       }
@@ -4610,10 +4600,10 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
         // sign first, so a flat/closed session still shows real top/bottom
         // performers instead of an empty list.
         const byPctDesc = [...stocks].sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0));
-        const gainers = byPctDesc.filter(r => r.pct > 0).slice(0, 20);
-        const losers  = byPctDesc.filter(r => r.pct < 0).reverse().slice(0, 20);
+        const gainers = byPctDesc.filter(r => r.pct != null && r.pct > 0).slice(0, 20);
+        const losers  = byPctDesc.filter(r => r.pct != null && r.pct < 0).reverse().slice(0, 20);
         const active  = [...stocks].filter(s => s.volume != null).sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
-        const snap = { gainers, losers, active, stocks, source: 'yahoo-fallback' };
+        const snap = { gainers, losers, active, stocks, source: 'yahoo-fallback', universe: 'Yahoo NSE sample', count: stocks.length, fetchedAt:new Date(yahooUniverseCache?.fetchedAt ?? Date.now()).toISOString() };
         snapshotCache = { data: snap, fetchedAt: Date.now(), dateIST: todayIST() };
         return snap;
       }
@@ -4630,12 +4620,31 @@ async function getMarketSnapshot(): Promise<MarketSnapshot> {
   finally { snapshotPromise = null; }
 }
 
+// Cross-sectional scanner shares the same in-flight, cached NSE universe as Market Pulse.
+app.get('/api/market/scan', async (_req,res) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const rows = await Promise.race([fetchNseUniverse(),new Promise<never>((_,reject) => {
+      timer = setTimeout(()=>reject(new Error('NSE scanner deadline')),12000);
+    })]);
+    const stocks = normalizeScanRows(rows);
+    const universe = universeCache?.indexUsed ?? 'Unknown';
+    const expected = Number(universe.match(/\d+$/)?.[0]) || null;
+    if (!stocks.length) throw new Error('No valid NSE equities');
+    res.json({success:true,source:'NSE',universe,expected,count:stocks.length,
+      partial:expected === null || stocks.length < expected || universe !== 'NIFTY 500',
+      fetchedAt:new Date(universeCache?.fetchedAt ?? Date.now()).toISOString(),stocks});
+  } catch {
+    res.status(503).json({success:false, error:'NSE universe is temporarily unavailable. Retry shortly.', stocks:[]});
+  } finally { clearTimeout(timer); }
+});
+
 // Top Gainers & Losers
 app.get('/api/market/movers', async (_req, res) => {
   const TTL = 3 * 60 * 1000;
   const stale = cacheGetStale<any>('market-movers', TTL, async () => {
     const snap = await getMarketSnapshot();
-    const result = { gainers: snap.gainers.slice(0, 15), losers: snap.losers.slice(0, 15), success: snap.gainers.length > 0 || snap.losers.length > 0, source: snap.source };
+    const result = { gainers: snap.gainers.slice(0, 15), losers: snap.losers.slice(0, 15), success: snap.gainers.length > 0 || snap.losers.length > 0, source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt };
     if (result.success) cacheSet('market-movers', result);
   });
   if (stale) return res.json(stale);
@@ -4647,7 +4656,7 @@ app.get('/api/market/movers', async (_req, res) => {
       gainers: snap.gainers.slice(0, 15),
       losers:  snap.losers.slice(0, 15),
       success: snap.gainers.length > 0 || snap.losers.length > 0,
-      source:  snap.source,
+      source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt,
     };
     if (result.success) cacheSet('market-movers', result);
     res.json(result);
@@ -4660,11 +4669,6 @@ app.get('/api/market/movers', async (_req, res) => {
 // Most Active by Volume & Value
 app.get('/api/market/most-active', async (_req, res) => {
   const TTL = 3 * 60 * 1000;
-  const stale = cacheGetStale<any>('market-most-active', TTL, async () => {
-    // background revalidate — result will be cached by the full handler below
-    await fetch(`http://localhost:${PORT}/api/market/most-active`).catch(() => {});
-  });
-  if (stale) return res.json(stale);
   const cached = cacheGetWithDateBust<any>('market-most-active', TTL);
   if (cached) return res.json(cached);
   try {
@@ -4681,10 +4685,7 @@ app.get('/api/market/most-active', async (_req, res) => {
     const merged = Array.from(mergedMap.values());
 
     // For stocks that have volume but no pre-computed value, compute it
-    const withValue = merged.map(s => ({
-      ...s,
-      value: s.value ?? (s.volume != null && s.price != null ? Math.round(s.volume * s.price) : null),
-    }));
+    const withValue = merged; // Report actual traded value only; LTP × volume is not turnover.
 
     const byVolume = withValue
       .filter(s => s.volume != null && s.volume > 0)
@@ -4697,7 +4698,7 @@ app.get('/api/market/most-active', async (_req, res) => {
       .slice(0, 15);
 
     const success = byVolume.length > 0 || byValue.length > 0;
-    const result = { byVolume, byValue, success, source: snap.source };
+    const result = { byVolume, byValue, success, source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt };
     if (success) cacheSet('market-most-active', result);
     res.json(result);
   } catch (e: any) {
@@ -4713,39 +4714,10 @@ app.get('/api/market/52week', async (_req, res) => {
   if (cached) return res.json(cached);
   try {
     const snap = await getMarketSnapshot();
-    // CORRECTED 2026: the universe sample on any given call is only ~75-200
-    // stocks (Yahoo batch) or a single NSE index slice — the odds that any
-    // of them are sitting within 0.1-0.5% of their actual 52-week extreme on
-    // a given day are low, so a tight band routinely matched ZERO stocks and
-    // the card went blank. Two changes: (1) widen the band to 2%, which is
-    // still "near the 52-week mark" in any meaningful sense but realistic
-    // for the universe size we actually have; (2) if even that band finds
-    // nothing, don't give up — show the N stocks CLOSEST to their 52-week
-    // high/low anyway, sorted by proximity, so the panel always has
-    // something real to show instead of "Market data unavailable".
-    const NEAR = 0.02;
-    const withHigh = snap.stocks.filter(s => s.high52 && s.price);
-    const withLow  = snap.stocks.filter(s => s.low52 && s.price);
-
-    let highs = withHigh
-      .filter(s => Math.abs(s.price - s.high52) / s.high52 <= NEAR)
-      .sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0)).slice(0, 15);
-    let lows = withLow
-      .filter(s => Math.abs(s.price - s.low52) / s.low52 <= NEAR)
-      .sort((a, b) => (a.pct ?? 0) - (b.pct ?? 0)).slice(0, 15);
-
-    if (highs.length === 0 && withHigh.length > 0) {
-      highs = [...withHigh]
-        .sort((a, b) => Math.abs(a.price - a.high52) / a.high52 - Math.abs(b.price - b.high52) / b.high52)
-        .slice(0, 15);
-    }
-    if (lows.length === 0 && withLow.length > 0) {
-      lows = [...withLow]
-        .sort((a, b) => Math.abs(a.price - a.low52) / a.low52 - Math.abs(b.price - b.low52) / b.low52)
-        .slice(0, 15);
-    }
-
-    const result = { highs, lows, success: highs.length > 0 || lows.length > 0, source: snap.source };
+    const highs = nearExtremes(snap.stocks,'high').slice(0,15);
+    const lows = nearExtremes(snap.stocks,'low').slice(0,15);
+    const hasExtrema = snap.stocks.some(s => Number.isFinite(s.high52) || Number.isFinite(s.low52));
+    const result = { highs, lows, success: hasExtrema, source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt, thresholdPct: 2 };
     if (result.success) cacheSet('market-52week', result);
     res.json(result);
   } catch (e: any) {

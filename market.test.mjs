@@ -69,3 +69,29 @@ assert.equal(chartOverlays(reference,'BB20').get(reference.at(-1).date).bbUpper,
 assert.equal(calendarYtdReturn([{date:'2026-12-31',price:100},{date:'2027-01-01',price:110}],'2027-01-01'),10);
 assert.equal(calendarYtdReturn([{date:'2027-01-01',price:110}],'2027-01-01'),null);
 console.log('Independent numerical and corporate-action basis regression assertions passed');
+
+import { normalizeScanRows, filterScanRows, nearExtremes } from './src/utils/marketScan.ts';
+const scanRows=normalizeScanRows([
+  {symbol:'NIFTY 500',lastPrice:100,pChange:15},
+  {symbol:'M&M',lastPrice:'1,100.00',previousClose:'1,000',pChange:99,totalTradedVolume:'1,23,456',totalTradedValue:'12,34,567.89',yearHigh:1120,yearLow:800},
+  {symbol:'TCS',lastPrice:100,previousClose:100,yearHigh:200,yearLow:100,totalTradedVolume:0},
+  {symbol:'UNKNOWN',lastPrice:500,pChange:'—',totalTradedVolume:'',yearHigh:450,yearLow:800},
+  {symbol:'TCS',lastPrice:900,pChange:90},
+  {symbol:'BAD',lastPrice:0,pChange:500}
+]);
+assert.deepEqual(scanRows.map(r=>r.symbol),['M&M','TCS','UNKNOWN']);
+assert.ok(Math.abs(scanRows[0].pct-10)<1e-9);
+assert.equal(scanRows[0].volume,123456);
+assert.equal(scanRows[0].value,1234567.89);
+assert.equal(scanRows[1].pct,0);
+assert.equal(scanRows[1].volume,0);
+assert.equal(scanRows[2].pct,null);
+assert.equal(scanRows[2].high52,null);
+assert.equal(scanRows[2].low52,null);
+assert.deepEqual(filterScanRows(scanRows,{minChange:0},'pct',false).map(r=>r.symbol),['TCS','M&M']);
+assert.deepEqual(filterScanRows(scanRows,{},'pct',true).map(r=>r.symbol),['M&M','TCS','UNKNOWN']);
+assert.deepEqual(filterScanRows(scanRows,{watchlist:[]},'price',true),[]);
+assert.deepEqual(filterScanRows(scanRows,{near:'high'},'price',true).map(r=>r.symbol),['M&M']);
+assert.deepEqual(nearExtremes(scanRows,'low').map(r=>r.symbol),['TCS']);
+assert.deepEqual(nearExtremes([{price:100,high52:150}],'high'),[]);
+console.log('Cross-sectional scanner normalization and ranking assertions passed');

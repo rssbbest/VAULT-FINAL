@@ -28,6 +28,7 @@ import {
 import { popularTickers } from '../data/popularTickers';
 import { computeRatometer, computeTechnicals, chartOverlays, type RatometerResult, type TechnicalsResult } from '../utils/stockUtils';
 import type { Quote, HistoryPoint, Announcement, SearchResult } from '../types';
+import MarketScanner from './MarketScanner';
 import PriceChart, { type ChartRange } from './PriceChart';
 import RatometerDial from './RatometerDial';
 import VaultWheel from './VaultWheel';
@@ -1968,6 +1969,7 @@ export default function ScreenerSection({
   selectedStockSymbol,
   setSelectedStockSymbol,
 }: ScreenerSectionProps) {
+  const [scannerOpen,setScannerOpen] = useState(!selectedStockSymbol);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searching, setSearching] = useState(false);
@@ -2324,6 +2326,8 @@ export default function ScreenerSection({
 
       {/* Content area */}
       <div className="bg-[var(--color-paper-raised)] p-6">
+      <div className="mb-4 space-y-3"><button type="button" aria-expanded={scannerOpen} onClick={()=>setScannerOpen(v=>!v)} className="border rule-line rounded-lg px-3 py-2 text-xs font-bold text-[var(--color-ink)]">{scannerOpen ? "Hide market scanner" : "Open market scanner"}</button>
+      {scannerOpen && <MarketScanner watchlist={watchlist} onSelect={symbol=>{setSelectedStockSymbol(symbol);setSearchQuery("");setScannerOpen(false);}}/>}</div>
       {selectedStockSymbol ? (
         <div className="space-y-6 animate-fadeIn">
           {/* Header card */}

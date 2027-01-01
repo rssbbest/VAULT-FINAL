@@ -22,7 +22,7 @@ globalThis.fetch = async input => {
   ]);
   if (url.pathname === '/api/equity-stockIndices') {
     return Response.json({data:[{symbol:'NIFTY 500',pChange:99},
-      ...Array.from({length:13},(_,i)=>({symbol:'EQ'+i,lastPrice:100+i,pChange:i-6}))]});
+      ...Array.from({length:13},(_,i)=>({symbol:'EQ'+i,lastPrice:100+i,pChange:i-6,totalTradedVolume:1000+i,yearHigh:i===0?100.5:200,yearLow:i===12?112:50,...(i===0?{totalTradedValue:87654}:{} )})),{symbol:'EQ0',lastPrice:200,pChange:70},{symbol:'BAD',lastPrice:'—',pChange:99}]});
   }
   if (url.pathname === '/news-by-trendlyne/') pageCalls++;
   if (url.pathname === '/v7/finance/quote') {
@@ -112,6 +112,19 @@ try {
   const movers = await (await get('market/movers')).json();
   assert.deepEqual(movers.gainers.map(x=>x.pct),[6,5,4,3,2,1]);
   assert.deepEqual(movers.losers.map(x=>x.pct),[-6,-5,-4,-3,-2,-1]);
+  const scan = await (await get('market/scan')).json();
+  assert.equal(scan.universe,'NIFTY 500');
+  assert.equal(scan.expected,500);
+  assert.equal(scan.partial,true);
+  assert.equal(scan.count,13);
+  assert.equal(scan.stocks.find(r=>r.symbol==='EQ0').value,87654);
+  assert.equal(scan.stocks.find(r=>r.symbol==='EQ1').value,null);
+  assert.equal(movers.count,13);
+  const active = await (await get('market/most-active')).json();
+  assert.deepEqual(active.byValue.map(r=>r.symbol),['EQ0']);
+  const near = await (await get('market/52week')).json();
+  assert.deepEqual(near.highs.map(r=>r.symbol),['EQ0']);
+  assert.deepEqual(near.lows.map(r=>r.symbol),['EQ12']);
   const large = Array.from({length:65},(_,i)=>'LOAD'+i);
   const query = '?symbols='+encodeURIComponent(large.join(','));
   const [events,json] = await Promise.all([
