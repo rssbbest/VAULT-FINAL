@@ -8,6 +8,14 @@ let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0;
 const chartCalls = new Map();
 globalThis.fetch = async input => {
   const url = new URL(input);
+  if (url.pathname === '/api/quote-equity') {
+    const symbol = url.searchParams.get('symbol');
+    if (symbol==='VALIDFUND') return Response.json({metadata:{symbol,pdSymbolPe:'24.5',pdSectorPe:'32'},
+      priceInfo:{lastPrice:'1,234.50',weekHighLow:{max:'1,500.00',min:'900'}}, securityInfo:{issuedSize:'1,00,000'}});
+    if (symbol==='INVALIDFUND') return Response.json({metadata:{symbol,pdSymbolPe:'',pdSectorPe:'32',industry:'IT'},
+      priceInfo:{lastPrice:'',weekHighLow:{max:'100',min:'200'}},securityInfo:{issuedSize:'1,00,000'}});
+    if (symbol==='WRONGFUND') return Response.json({metadata:{symbol:'TCS',pdSymbolPe:50}});
+  }
   if (url.pathname === '/api/fiidiiTradeReact') return Response.json([
     {category:'FII/FPI *',date:'31-Dec-2026',buyValue:'1,234.56',sellValue:'2,345.67',netValue:'-1,111.11'},
     {category:'DII **',date:'30-Dec-2026',netValue:'500.25'}
@@ -69,6 +77,16 @@ try {
   assert.equal(partial.fundamentals.week52High,125);
   assert.equal(partial.fundamentals.peRatio,null);
   assert.equal((await get('stocks/fundamentals?symbol=INFY')).status,502);
+  const validFund = await (await get('stocks/fundamentals?symbol=VALIDFUND')).json();
+  assert.equal(validFund.source,'nse');
+  assert.equal(validFund.partial,true);
+  assert.equal(validFund.fundamentals.marketCap,123450000);
+  assert.equal(validFund.fundamentals.peRatio,24.5);
+  assert.equal(validFund.fundamentals.week52High,1500);
+  assert.equal(validFund.fundamentals.eps,null);
+  assert.equal((await get('stocks/fundamentals?symbol=INVALIDFUND')).status,502);
+  assert.equal((await get('stocks/fundamentals?symbol=WRONGFUND')).status,502);
+  assert.equal((await get('stocks/fundamentals?symbol=INVALID%2FTEST')).status,400);
   const stream = await (await get('stocks/quote-stream?symbols='+encodeURIComponent(tickers.join(',')))).text();
   const rows = stream.split('\n').filter(x=>x.startsWith('data: {')).map(x=>JSON.parse(x.slice(6))).filter(x=>x.symbol);
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
