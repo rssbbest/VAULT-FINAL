@@ -1,5 +1,5 @@
 import { startDate } from './src/utils/window';
-import { normalizeNseFlows, normalizeTrendlyneFlows } from './src/utils/institutionalFlows';
+import { normalizeNseFlows, normalizeTrendlyneFlows, parseCrore as parseFinancialNumber } from './src/utils/institutionalFlows';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
@@ -2890,7 +2890,7 @@ app.get('/api/stocks/sector-peers', async (req, res) => {
 // ---------------------------------------------------------------------------
 app.get('/api/stocks/fundamentals', async (req, res) => {
   const symbol = (req.query.symbol as string || '').trim().toUpperCase();
-  if (!symbol) return res.status(400).json({ error: 'symbol is required' });
+  if (!/^[A-Z0-9&._-]{1,32}$/.test(symbol)) return res.status(400).json({ error: 'Invalid NSE symbol' });
 
   const fundCacheKey = `fundamentals-${symbol}`;
   const cachedFund = cacheGet<any>(fundCacheKey, 15 * 60 * 1000);
@@ -2898,6 +2898,35 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
     console.log(`[fundamentals] ${symbol}: serving from cache`);
     return res.json(cachedFund);
   }
+
+  // Reject non-finite, empty and placeholder data before treating a source as usable.
+  const numeric = (value: unknown) => parseFinancialNumber(value);
+  function clean(raw: Record<string, unknown>): Record<string, number | string | null> {
+    const result = Object.fromEntries(Object.entries(raw).map(([key,value]) =>
+      [key,key === 'industry' ? (typeof value === 'string' && value.trim() ? value.trim() : null) : numeric(value)]));
+    for (const key of ['marketCap','week52High','week52Low','avgVolume']) {
+      const v = result[key];
+      if (typeof v === 'number' && (v < 0 || (key !== 'avgVolume' && v === 0))) result[key] = null;
+    }
+    if (typeof result.week52High === 'number' && typeof result.week52Low === 'number' &&
+        result.week52High < result.week52Low) {
+      result.week52High = result.week52Low = null;
+    }
+    return result;
+  }
+  const hasStockValue = (f: Record<string, number | string | null>) =>
+    Object.entries(f).some(([key,v]) => key !== 'sectorPe' && key !== 'industry' && typeof v === 'number');
+  function responseFor(raw: Record<string, unknown>, source: string) {
+    const fundamentals = clean(raw);
+    if (!hasStockValue(fundamentals)) throw new Error('Source returned no usable stock fundamentals');
+    const partial = Object.entries(fundamentals).some(([key,v]) => key !== 'industry' && key !== 'sectorPe' && v === null);
+    return { symbol, fundamentals, success: true, source, partial,
+      ...(partial ? {note:'Some financial fields are unavailable from this source and are shown as missing, not estimated.'} : {}) };
+  }
+  const scaled = (value: unknown, factor: number) => {
+    const n = numeric(value);
+    return n === null ? null : n * factor;
+  };
 
   // --- Attempt 1: Finnhub basic financials (primary, keyed API) -----------
   async function bounded<T>(task: Promise<T>, ms: number): Promise<T> {
@@ -2914,18 +2943,19 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
     const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (!r.ok) throw new Error(`Finnhub metrics ${r.status}`);
     const data: any = await r.json();
+    if (data.symbol && data.symbol !== sym) throw new Error('Finnhub symbol mismatch');
     const m = data.metric || {};
     return {
       peRatio:       m['peBasicExclExtraTTM'] ?? m['peTTM'] ?? null,
       forwardPE:     null,
       eps:           m['epsBasicExclExtraItemsTTM'] ?? m['epsTTM'] ?? null,
-      marketCap:     m['marketCapitalization'] != null ? m['marketCapitalization'] * 1e6 : null,
+      marketCap:     scaled(m['marketCapitalization'], 1e6),
       bookValue:     m['bookValuePerShareQuarterly'] ?? null,
       dividendYield: m['dividendYieldIndicatedAnnual'] ?? null,
       pbRatio:       m['pbAnnual'] ?? m['pbQuarterly'] ?? null,
       week52High:    m['52WeekHigh'] ?? null,
       week52Low:     m['52WeekLow'] ?? null,
-      avgVolume:     m['10DayAverageTradingVolume'] != null ? m['10DayAverageTradingVolume'] * 1e6 : null,
+      avgVolume:     scaled(m['10DayAverageTradingVolume'], 1e6),
       debtToEquity:  m['totalDebt/totalEquityAnnual'] ?? null,
       roe:           m['roeRfy'] ?? m['roeTTM'] ?? null,
       roce: null,
@@ -2940,12 +2970,12 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
     if (FINNHUB_API_KEY) for (const trySymbol of [`${symbol}.NS`]) {
       try {
         const f = await bounded(tryFinnhubFundamentals(trySymbol), 3000);
-        const hasAnyValue = Object.values(f).some(v => v !== null);
+        const hasAnyValue = hasStockValue(clean(f));
         if (hasAnyValue) { fundamentals = f; break; }
       } catch { /* try next variant */ }
     }
-    if (fundamentals && Object.values(fundamentals).some(v => v !== null)) {
-      const result = { symbol, fundamentals, success: true, source: 'finnhub' };
+    if (fundamentals) {
+      const result = responseFor(fundamentals, 'finnhub');
       cacheSet(fundCacheKey, result);
       return res.json(result);
     }
@@ -2963,7 +2993,7 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
   const ticker = `${symbol}.NS`;
 
   async function tryYahooQuoteSummary(auth: { cookie: string; crumb: string } | null): Promise<any> {
-    const base = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${ticker}?modules=summaryDetail,defaultKeyStatistics,financialData,price`;
+    const base = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(ticker)}?modules=summaryDetail,defaultKeyStatistics,financialData,price`;
     const url = auth ? `${base}&crumb=${encodeURIComponent(auth.crumb)}` : base;
     const response = await fetch(url, {
       headers: auth ? { ...BROWSER_HEADERS, Cookie: auth.cookie } : BROWSER_HEADERS,
@@ -2987,6 +3017,7 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
     const ks = result.defaultKeyStatistics || {};
     const fd = result.financialData || {};
     const pr = result.price || {};
+    if ((pr.symbol && pr.symbol !== ticker) || (pr.currency && pr.currency !== 'INR')) throw new Error('Yahoo stock identity or currency mismatch');
 
     const fundamentals = {
       peRatio:       sd.trailingPE?.raw ?? null,
@@ -2994,26 +3025,23 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
       eps:           ks.trailingEps?.raw ?? null,
       marketCap:     pr.marketCap?.raw ?? sd.marketCap?.raw ?? null,
       bookValue:     ks.bookValue?.raw ?? null,
-      dividendYield: sd.dividendYield?.raw != null ? sd.dividendYield.raw * 100 : null,
+      dividendYield: scaled(sd.dividendYield?.raw, 100),
       pbRatio:       ks.priceToBook?.raw ?? null,
       week52High:    sd.fiftyTwoWeekHigh?.raw ?? null,
       week52Low:     sd.fiftyTwoWeekLow?.raw ?? null,
       avgVolume:     sd.averageVolume?.raw ?? null,
-      debtToEquity:  fd.debtToEquity?.raw != null ? fd.debtToEquity.raw / 100 : null,
-      roe:           fd.returnOnEquity?.raw != null ? fd.returnOnEquity.raw * 100 : null,
+      debtToEquity:  scaled(fd.debtToEquity?.raw, 0.01),
+      roe:           scaled(fd.returnOnEquity?.raw, 100),
       roce: null,
-      revenueGrowth: fd.revenueGrowth?.raw != null ? fd.revenueGrowth.raw * 100 : null,
-      grossMargins:  fd.grossMargins?.raw != null ? fd.grossMargins.raw * 100 : null,
+      revenueGrowth: scaled(fd.revenueGrowth?.raw, 100),
+      grossMargins:  scaled(fd.grossMargins?.raw, 100),
       currentRatio:  fd.currentRatio?.raw ?? null,
     };
 
     // If Yahoo returned a result shell but every field is empty (happens
     // occasionally for NSE-only small/mid caps that Yahoo barely covers),
     // treat it as a miss and fall through to the NSE source below.
-    const hasAnyValue = Object.values(fundamentals).some(v => v !== null);
-    if (!hasAnyValue) throw new Error('Yahoo returned no usable fundamentals fields');
-
-    const yahooResult = { symbol, fundamentals, success: true, source: 'yahoo-finance' };
+    const yahooResult = responseFor(fundamentals, 'yahoo-finance');
     cacheSet(fundCacheKey, yahooResult);
     return res.json(yahooResult);
   } catch (error: any) {
@@ -3036,11 +3064,12 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
 
     // NSE's "pdSymbolPe" is the stock's trailing P/E; "pdSectorPe" is the
     // sector average — we only surface the stock-specific one here.
-    const peRatio = metadata?.pdSymbolPe != null ? Number(metadata.pdSymbolPe) : null;
-    const sectorPe = metadata?.pdSectorPe != null ? Number(metadata.pdSectorPe) : null;
-    const issuedSize = securityInfo?.issuedSize != null ? Number(securityInfo.issuedSize) : null;
-    const lastPrice = priceInfo?.lastPrice != null ? Number(priceInfo.lastPrice) : null;
-    const marketCap = (lastPrice != null && issuedSize != null) ? lastPrice * issuedSize : null;
+    if (metadata.symbol && metadata.symbol !== symbol) throw new Error('NSE symbol mismatch');
+    const peRatio = numeric(metadata?.pdSymbolPe);
+    const sectorPe = numeric(metadata?.pdSectorPe);
+    const issuedSize = numeric(securityInfo?.issuedSize);
+    const lastPrice = numeric(priceInfo?.lastPrice);
+    const marketCap = lastPrice !== null && lastPrice > 0 && issuedSize !== null && issuedSize > 0 ? lastPrice * issuedSize : null;
 
     const fundamentals = {
       peRatio,
@@ -3050,8 +3079,8 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
       bookValue: null,
       dividendYield: null,
       pbRatio: null,
-      week52High: wk52?.max != null ? Number(wk52.max) : null,
-      week52Low: wk52?.min != null ? Number(wk52.min) : null,
+      week52High: numeric(wk52?.max),
+      week52Low: numeric(wk52?.min),
       avgVolume: null,
       debtToEquity: null,
       roe: null,
@@ -3063,16 +3092,7 @@ app.get('/api/stocks/fundamentals', async (req, res) => {
       industry: industryInfo?.industry || metadata?.industry || null,
     };
 
-    const hasAnyValue = Object.values(fundamentals).some(v => v !== null);
-    if (!hasAnyValue) throw new Error('NSE returned no usable fundamentals fields');
-
-    const nseResult = {
-      symbol,
-      fundamentals,
-      success: true,
-      source: 'nse',
-      note: 'Some fields (ROE, ROCE, debt-to-equity, EPS) are not available from NSE\'s public quote feed and are omitted rather than guessed.',
-    };
+    const nseResult = responseFor(fundamentals, 'nse');
     cacheSet(fundCacheKey, nseResult);
     return res.json(nseResult);
   } catch (error: any) {
