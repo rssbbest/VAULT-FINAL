@@ -1,16 +1,13 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
-
-const app = initializeApp(firebaseConfig);
+import {app,auth} from './firebaseAuth';
+export {auth};
 
 // Spark plan only supports a single, automatically-named "(default)"
 // database — you cannot create or target a custom database ID until you
 // upgrade to the Blaze plan. So we just call getFirestore(app) with no
 // second argument, which connects to (default).
 export const db = getFirestore(app);
-export const auth = getAuth();
+
 
 export enum OperationType {
   CREATE = 'create',

@@ -1,20 +1,10 @@
 import React, { useState, useEffect, lazy, Suspense } from 'react';
-import {
-  auth,
-  db
-} from './firebase';
+import {auth} from './firebaseAuth';
 import {
   onAuthStateChanged,
   signOut,
   User
 } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  setDoc,
-  deleteDoc,
-  onSnapshot
-} from 'firebase/firestore';
 
 import {
   Bell,
@@ -1223,7 +1213,9 @@ export default function App() {
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, []);
-  const [watchlistState, setWatchlistState] = useState<{owner: string | null; symbols: string[]}>({owner:null,symbols:[]});
+  const [watchlistState, setWatchlistState] = useState<{owner: string | null; symbols: string[]; status:'loading'|'cached'|'ready'|'error'}>({owner:null,symbols:[],status:'loading'});
+  const [watchlistSyncRevision,setWatchlistSyncRevision] = useState(0);
+  const watchlistSyncStatus=currentUser && watchlistState.owner===currentUser.uid ? watchlistState.status : 'loading';
   const watchlist = currentUser && watchlistState.owner === currentUser.uid ? watchlistState.symbols : [];
   const [selectedStockSymbol, setSelectedStockSymbol] = useState<string | null>(null);
   const [pushNotification, setPushNotification] = useState<string | null>(null);
@@ -1266,7 +1258,7 @@ export default function App() {
       }
       setAuthLoading(false);
       const owner = user?.emailVerified ? user.uid : null;
-      setWatchlistState(previous => previous.owner === owner ? previous : {owner,symbols:[]});
+      setWatchlistState(previous => previous.owner === owner ? previous : {owner,symbols:[],status:'loading'});
       if (!owner) setSelectedStockSymbol(null);
     });
     return () => unsubscribe();
@@ -1276,32 +1268,35 @@ export default function App() {
     if (!currentUser) return;
     const uid = currentUser.uid;
     let active = true;
-    const watchlistRef = collection(db, 'users', uid, 'watchlist');
-    // Subscribe to real-time updates — this fires immediately with cached data
-    // even if the user is offline, then syncs when online.
-    const unsubscribe = onSnapshot(
-      watchlistRef,
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        if (!active || auth.currentUser?.uid !== uid) return;
-        const items = snapshot.docs
-          .map(d => (d.data().symbol || '').toUpperCase())
-          .filter(Boolean);
-        setWatchlistState({owner:uid,symbols:Array.from(new Set(items))});
-      },
-      (error) => {
-        if (!active || auth.currentUser?.uid !== uid) return;
-        setWatchlistState({owner:uid,symbols:[]});
-        setPushNotification('Watchlist sync failed. Check sign-in and Firestore permissions.');
-      }
-    );
-    return () => { active = false; unsubscribe(); };
-  }, [currentUser]);
+    let unsubscribe: (()=>void)|undefined;
+    const stillCurrent=()=>active && auth.currentUser?.uid===uid && auth.currentUser?.emailVerified===true;
+    setWatchlistState(prev=>({owner:uid,symbols:prev.owner===uid?prev.symbols:[],status:'loading'}));
+    const fail=()=>{
+      if(!stillCurrent()) return;
+      setWatchlistState(prev=>({owner:uid,symbols:prev.owner===uid?prev.symbols:[],status:'error'}));
+      setPushNotification('Watchlist sync failed. Check sign-in and Firestore permissions.');
+    };
+    import('./firestoreClient').then(({db,collection,onSnapshot})=>{
+      if(!stillCurrent()) return;
+      unsubscribe=onSnapshot(collection(db,'users',uid,'watchlist'),{includeMetadataChanges:true},
+        snapshot=>{
+          if(!stillCurrent())return;
+          const symbols=Array.from(new Set(snapshot.docs.map(d=>d.data().symbol)
+            .filter((s):s is string=>typeof s==='string' && /^[A-Z0-9&._-]{1,32}$/.test(s))));
+          setWatchlistState({owner:uid,symbols,status:snapshot.metadata.fromCache?'cached':'ready'});
+        },fail);
+    }).catch(fail);
+    return ()=>{active=false;unsubscribe?.();};
+  }, [currentUser,watchlistSyncRevision]);
 
   const handleToggleWatchlist = async (symbol: string) => {
     if (!currentUser) {
       setPushNotification('Please sign in to edit your watchlist');
       setTimeout(() => setPushNotification(null), 3000);
+      return;
+    }
+    if(watchlistSyncStatus!=='ready') {
+      setPushNotification('Watchlist is not synced. Retry the connection before editing.');
       return;
     }
     const cleanSymbol = symbol.trim().toUpperCase();
@@ -1310,6 +1305,8 @@ export default function App() {
       return;
     }
     try {
+      const {db,doc,setDoc,deleteDoc}=await import('./firestoreClient');
+      if(auth.currentUser?.uid!==currentUser.uid || !auth.currentUser.emailVerified) return;
       if (watchlist.includes(cleanSymbol)) {
         await deleteDoc(doc(db, 'users', currentUser.uid, 'watchlist', cleanSymbol));
         setPushNotification(`Removed ${cleanSymbol} from watchlist`);
@@ -1775,7 +1772,7 @@ export default function App() {
                 <div className="bg-gradient-to-r from-[#0B0E14] to-[#111520] px-6 py-4 flex justify-between items-center">
                   <div>
                     <h3 className="text-base font-display font-semibold text-white">My Watchlist</h3>
-                    <p className="text-white/50 text-[10px] font-tape mt-0.5">Live NSE prices · refreshed on every load</p>
+                    <p className="text-white/50 text-[10px] font-tape mt-0.5">Latest available NSE quotes · refreshed automatically</p>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="bg-white/10 text-white/80 font-tape text-[10px] font-bold px-3 py-1 rounded-full border border-white/20">
@@ -1789,6 +1786,12 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                {watchlistSyncStatus!=='ready' && (
+                  <div className="px-6 pt-4 flex flex-wrap items-center gap-2 text-xs text-[var(--color-ink-soft)]">
+                    <span>{watchlistSyncStatus==='error' ? 'Watchlist sync failed. Last known list may be incomplete.' : watchlistSyncStatus==='cached' ? 'Cached watchlist — waiting for server confirmation.' : 'Connecting to your private watchlist…'}</span>
+                    <button className="border rule-line rounded px-2 py-1" onClick={()=>setWatchlistSyncRevision(v=>v+1)}>Retry sync</button>
+                  </div>
+                )}
                 {/* Progressive-load status — replaces the old page Prev/Next controls.
                     Quotes still arrive from the server a batch at a time (see
                     fetchQuotesBatched in server.ts), so this just reflects that
@@ -1817,6 +1820,8 @@ export default function App() {
                         />
                       ))}
                     </div>
+                  ) : watchlistSyncStatus!=='ready' ? (
+                    <div className="p-8 text-center text-sm text-[var(--color-ink-soft)]">Watchlist not yet confirmed by the database.</div>
                   ) : (
                     <div className="border border-dashed rule-line rounded-xl p-12 text-center">
                       <div className="w-14 h-14 rounded-2xl bg-[var(--color-ink)] flex items-center justify-center mx-auto mb-4">
