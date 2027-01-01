@@ -11,6 +11,13 @@ globalThis.fetch = async input => {
   const url = new URL(input);
   if (url.pathname === '/api/quote-equity') {
     const symbol = url.searchParams.get('symbol');
+    if (['NSEOK','NSENOPREV','NSENODATE','NSEWRONG'].includes(symbol)) {
+      const date=new Date((now-86400)*1000+19800000);
+      const dateStr=date.toISOString().slice(0,10);
+      const stamp=dateStr.slice(8,10)+'-'+['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][date.getUTCMonth()]+'-'+dateStr.slice(0,4)+' 15:30:00';
+      return Response.json({info:{symbol:symbol==='NSEWRONG'?'TCS':symbol},metadata:{lastUpdateTime:symbol==='NSENODATE'?null:stamp},
+        priceInfo:{lastPrice:'110.00',previousClose:symbol==='NSENOPREV'?null:'100.00'}});
+    }
     if (symbol==='VALIDFUND') return Response.json({metadata:{symbol,pdSymbolPe:'24.5',pdSectorPe:'32'},
       priceInfo:{lastPrice:'1,234.50',weekHighLow:{max:'1,500.00',min:'900'}}, securityInfo:{issuedSize:'1,00,000'}});
     if (symbol==='INVALIDFUND') return Response.json({metadata:{symbol,pdSymbolPe:'',pdSectorPe:'32',industry:'IT'},
@@ -27,15 +34,18 @@ globalThis.fetch = async input => {
   }
   if (url.pathname === '/news-by-trendlyne/') pageCalls++;
   if (url.pathname === '/v7/finance/quote') {
+    if (/NSE|INRWRONG/.test(url.searchParams.get('symbols'))) return Response.json({quoteResponse:{result:[]}});
     if (url.searchParams.get('symbols').includes('LOAD')) {
       bulkFailures++;
       return new Response('unauthorized',{status:401});
     }
     return Response.json({quoteResponse:{result:url.searchParams.get('symbols').split(',').map(symbol=>({
-      symbol, regularMarketPrice:110, regularMarketPreviousClose:100, regularMarketTime:now
+      symbol, currency:'INR', regularMarketPrice:110, regularMarketPreviousClose:100, regularMarketTime:now
     }))}});
   }
   if (url.pathname.startsWith('/v8/finance/chart/')) {
+    if (url.pathname.includes('/NSE')) return new Response('missing',{status:404});
+    if (url.pathname.includes('/INRWRONG')) return Response.json({chart:{result:[{meta:{symbol:'TCS.NS',currency:'USD',regularMarketTime:now,regularMarketPrice:110},timestamp:[now-86400,now],indicators:{quote:[{close:[100,110]}]}}]}});
     if (url.pathname.includes('/LOAD')) {
       const ticker = url.pathname.split('/').at(-1);
       chartCalls.set(ticker,(chartCalls.get(ticker)||0)+1);
@@ -104,6 +114,11 @@ try {
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
   assert.ok(rows.every(x=>x.quote.chgPct===10));
   assert.ok(stream.includes('event: done'));
+  const invalidQuotes = await (await get('stocks/quote?symbols=NSEOK,NSENOPREV,NSENODATE,NSEWRONG,INRWRONG')).json();
+  assert.equal(invalidQuotes.quotes.NSEOK.success,true);
+  assert.equal(invalidQuotes.quotes.NSEOK.chgPct,10);
+  assert.equal(invalidQuotes.quotes.NSEOK.quoteDate,new Date((now-86400)*1000+19800000).toISOString().slice(0,10));
+  for (const symbol of ['NSENOPREV','NSENODATE','NSEWRONG','INRWRONG']) assert.equal(invalidQuotes.quotes[symbol].success,false,symbol);
   const flow = await (await get('market/fii-dii')).json();
   assert.equal(flow.source,'nse');
   assert.equal(flow.latest.date,'2026-12-31');
