@@ -381,9 +381,9 @@ const STAGGER_MS = 120;
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 export default function MarketsDataPanel() {
-  const [moversData, setMoversData]         = useState<{ gainers: StockRow[]; losers: StockRow[]; success: boolean; source?: string; universe?:string; count?:number; fetchedAt?:string } | null>(null);
-  const [activeData, setActiveData]         = useState<{ byVolume: StockRow[]; byValue: StockRow[]; success: boolean; source?:string; universe?:string; count?:number; fetchedAt?:string } | null>(null);
-  const [weekData, setWeekData]             = useState<{ highs: StockRow[]; lows: StockRow[]; success: boolean; source?:string; universe?:string; count?:number; fetchedAt?:string } | null>(null);
+  const [moversData, setMoversData]         = useState<{ gainers: StockRow[]; losers: StockRow[]; success: boolean; source?: string; universe?:string; count?:number; fetchedAt?:string;marketAsOf?:string|null;sessionDate?:string|null;mode?:string;provider?:string;partial?:boolean } | null>(null);
+  const [activeData, setActiveData]         = useState<{ byVolume: StockRow[]; byValue: StockRow[]; success: boolean; source?:string; universe?:string; count?:number; fetchedAt?:string;marketAsOf?:string|null;sessionDate?:string|null;mode?:string;provider?:string;partial?:boolean } | null>(null);
+  const [weekData, setWeekData]             = useState<{ highs: StockRow[]; lows: StockRow[]; success: boolean; source?:string; universe?:string; count?:number; fetchedAt?:string;marketAsOf?:string|null;sessionDate?:string|null;mode?:string;provider?:string;partial?:boolean } | null>(null);
   const [fiiData, setFiiData]               = useState<{ latest: FiiDiiDay | null; history: FiiDiiDay[]; success: boolean; source?: string } | null>(null);
   const [sectorData, setSectorData]         = useState<{ sectors: Sector[]; success: boolean; source?: string } | null>(null);
   const [dealsData, setDealsData]           = useState<{ block: DealRow[]; bulk: DealRow[]; success: boolean } | null>(null);
@@ -462,7 +462,7 @@ export default function MarketsDataPanel() {
   const isYahooFallback = [moversData?.source, sectorData?.source, (activeData as any)?.source, (weekData as any)?.source]
     .some(src => src && fallbackSources.has(src));
 
-  const coverage = (data:{universe?:string;count?:number;fetchedAt?:string}|null) => data?.universe ? <p className="text-[10px] text-[var(--color-ink-soft)] mb-2">{data.universe} · {data.count ?? '—'} returned{data.fetchedAt ? ' · fetched '+new Date(data.fetchedAt).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})+' IST' : ''}</p> : null;
+  const coverage = (data:{universe?:string;count?:number;fetchedAt?:string;marketAsOf?:string|null;sessionDate?:string|null;mode?:string;provider?:string;partial?:boolean}|null) => data?.universe ? <p className="text-[10px] text-[var(--color-ink-soft)] mb-2">{data.provider?data.provider+' · ':''}{data.universe} · {data.count ?? '—'} returned{data.partial?' (partial)':''} · {data.mode==='eod'?'EOD':data.mode==='delayed'?'Delayed':data.mode==='live'?'Provider live':'Timing unverified'} · session {data.sessionDate??'unknown'}{data.fetchedAt ? ' · fetched '+new Date(data.fetchedAt).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})+' IST' : ''}</p> : null;
   return (
     <div className="space-y-4">
 

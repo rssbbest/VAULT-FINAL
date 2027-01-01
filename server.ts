@@ -1,3 +1,4 @@
+import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
 import { normalizeNseFlows, normalizeTrendlyneFlows, parseCrore as parseFinancialNumber } from './src/utils/institutionalFlows';
@@ -4094,7 +4095,7 @@ async function fetchNsePath(path: string) {
 // to "NIFTY 500" if that first call fails — so a working-but-narrower result
 // beats no result, while still giving the wider universe a chance if NSE
 // ever does serve it on this path again.
-let universeCache: { data: any[]; fetchedAt: number; indexUsed: string; dateIST: string } | null = null;
+let universeCache: { data: any[]; fetchedAt: number; indexUsed: string; dateIST: string; marketAsOf:string|null } | null = null;
 const UNIVERSE_TTL = 3 * 60 * 1000;
 
 // CORRECTED: user wants Gainers/Losers/Most-Active/52-week to reflect the
@@ -4127,7 +4128,7 @@ async function fetchNseUniverse(): Promise<any[]> {
         // CRITICAL: always verify data is an array before using it
         const rows: any[] = safeArray(data?.data);
         if (normalizeScanRows(rows).length < 5) { lastErr = new Error(`too few rows (${rows.length}) for ${indexValue}`); continue; }
-        universeCache = { data: rows, fetchedAt: Date.now(), indexUsed: indexValue, dateIST: todayIST() };
+        universeCache = { data: rows, fetchedAt: Date.now(), indexUsed: indexValue, dateIST: todayIST(), marketAsOf:sourceTimestamp(data?.timestamp) };
         console.log(`[nse-universe] loaded ${rows.length} rows via ${indexValue}`);
         return rows;
       } catch (e: any) {
@@ -4454,101 +4455,93 @@ async function fetchYahooUniverse():Promise<any[]> {
 // Returns: { gainers, losers, active, stocks (full universe), source }
 // ---------------------------------------------------------------------------
 interface MarketSnapshot {
-  gainers: any[];
-  losers:  any[];
-  active:  any[];
-  stocks:  any[];
-  source:  string;
-  universe?: string;
-  count?: number;
-  fetchedAt?: string;
+  gainers:any[]; losers:any[]; active:any[]; stocks:any[]; source:string;
+  universe?:string; count?:number; fetchedAt?:string; provider?:string;
+  marketAsOf?:string|null; sessionDate?:string|null; mode?:MarketMode; expected?:number|null; partial?:boolean;
 }
-
-let snapshotCache: { data: MarketSnapshot; fetchedAt: number; dateIST: string } | null = null;
-const SNAPSHOT_TTL = 3 * 60 * 1000;
-let snapshotPromise: Promise<MarketSnapshot> | null = null;
-
-async function getMarketSnapshot(): Promise<MarketSnapshot> {
-  if (snapshotCache && Date.now() - snapshotCache.fetchedAt < SNAPSHOT_TTL && snapshotCache.dateIST === todayIST()) {
-    return snapshotCache.data;
-  }
-  if (snapshotPromise) return snapshotPromise;
-
-  snapshotPromise = (async (): Promise<MarketSnapshot> => {
-    // SOURCE 1: NSE live universe
+let snapshotCache:{data:MarketSnapshot;fetchedAt:number;dateIST:string}|null=null;
+const SNAPSHOT_TTL=3*60*1000;
+let snapshotPromise:Promise<MarketSnapshot>|null=null;
+function buildSnapshot(stocks:any[],meta:Omit<MarketSnapshot,'gainers'|'losers'|'active'|'stocks'|'count'>):MarketSnapshot {
+  const byPct=[...stocks].filter(r=>Number.isFinite(r.pct)).sort((a,b)=>b.pct-a.pct||a.symbol.localeCompare(b.symbol));
+  const result={...meta,stocks,count:stocks.length,gainers:byPct.filter(r=>r.pct>0).slice(0,20),losers:byPct.filter(r=>r.pct<0).reverse().slice(0,20),
+    active:[...stocks].filter(r=>Number.isFinite(r.volume)).sort((a,b)=>b.volume-a.volume)};
+  snapshotCache={data:result,fetchedAt:Date.now(),dateIST:todayIST()};
+  return result;
+}
+async function fetchAuthorizedSnapshot() {
+  const raw=process.env.VAULT_MARKET_SNAPSHOT_URL;
+  if(!raw) return null;
+  try {
+    const url=new URL(raw);
+    // Owner-configured HTTPS endpoint only. Do not follow redirects or forward a token to another host.
+    if(url.protocol!=='https:'||url.username||url.password||url.hash) return null;
+    const headers:Record<string,string>={Accept:'application/json'};
+    const token=process.env.VAULT_MARKET_SNAPSHOT_TOKEN;
+    if(token) headers.Authorization='Bearer '+token;
+    const signal=AbortSignal.timeout(8000);
+    const response=await fetch(url,{headers,redirect:'error',signal});
+    if(!response.ok||!response.body) return null;
+    const max=16*1024*1024;
+    const reader=response.body.getReader();const chunks:Uint8Array[]=[];let size=0;
     try {
-      const rows = await Promise.race([fetchNseUniverse(),new Promise<never>((_,reject) =>
-        setTimeout(()=>reject(new Error('NSE snapshot deadline')),12000))]);
-      const stocks = normalizeScanRows(rows);
-      if (stocks.length >= 10) {
-        // Rank by pct rather than filtering on sign first. On a flat/closed
-        // session pct can be 0 (or very near it) for almost every stock —
-        // strictly requiring pct > 0 / pct < 0 then yields EMPTY gainers and
-        // losers arrays even though there IS data to show. Always return the
-        // top/bottom N by pct so the panel shows the prior session's actual
-        // best/worst performers instead of going blank.
-        const byPctDesc = [...stocks].sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0));
-        const gainers = byPctDesc.filter(r => r.pct != null && r.pct > 0).slice(0, 20);
-        const losers  = byPctDesc.filter(r => r.pct != null && r.pct < 0).reverse().slice(0, 20);
-        const active  = [...stocks].sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
-        const snap = { gainers, losers, active, stocks, source: 'nse-live', universe: universeCache?.indexUsed, count: stocks.length, fetchedAt: new Date(universeCache?.fetchedAt ?? Date.now()).toISOString() };
-        snapshotCache = { data: snap, fetchedAt: Date.now(), dateIST: todayIST() };
-        return snap;
+      while(true) {
+        const {value,done}=await reader.read();if(done) break;
+        size+=value.byteLength;if(size>max){await reader.cancel();return null;}
+        chunks.push(value);
       }
-    } catch (e: any) {
-      console.warn('[market-snapshot] NSE failed:', e.message);
-    }
-
-    // SOURCE 2: Yahoo Finance batch (reliable fallback when NSE is down)
+    } finally {reader.releaseLock();}
+    const data=JSON.parse(Buffer.concat(chunks,size).toString('utf8'));
+    return validateAuthorizedSnapshot(data);
+  } catch {console.warn('[market-snapshot] configured authorized feed unavailable or invalid');return null;}
+}
+async function getMarketSnapshot():Promise<MarketSnapshot> {
+  if(snapshotCache&&Date.now()-snapshotCache.fetchedAt<SNAPSHOT_TTL&&snapshotCache.dateIST===todayIST()) return snapshotCache.data;
+  if(snapshotPromise) return snapshotPromise;
+  snapshotPromise=(async():Promise<MarketSnapshot>=>{
+    // Prefer the authorized bulk data feed when configured by the site owner.
+    const licensed=await fetchAuthorizedSnapshot();
+    if(licensed) return buildSnapshot(licensed.stocks,{source:'authorized-snapshot',provider:licensed.provider,universe:licensed.universe,
+      expected:licensed.expected,partial:licensed.partial,marketAsOf:licensed.marketAsOf,sessionDate:licensed.sessionDate,mode:licensed.mode,fetchedAt:new Date().toISOString()});
     try {
-      const stocks = await fetchYahooUniverse();
-      if (stocks.length > 0) {
-        // Same logic as the NSE branch above: rank by pct, never filter on
-        // sign first, so a flat/closed session still shows real top/bottom
-        // performers instead of an empty list.
-        const byPctDesc = [...stocks].sort((a, b) => (b.pct ?? 0) - (a.pct ?? 0));
-        const gainers = byPctDesc.filter(r => r.pct != null && r.pct > 0).slice(0, 20);
-        const losers  = byPctDesc.filter(r => r.pct != null && r.pct < 0).reverse().slice(0, 20);
-        const active  = [...stocks].filter(s => s.volume != null).sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
-        const snap = { gainers, losers, active, stocks, source: 'yahoo-fallback', universe: 'Yahoo NSE sample', count: stocks.length, fetchedAt:new Date(yahooUniverseCache?.fetchedAt ?? Date.now()).toISOString() };
-        snapshotCache = { data: snap, fetchedAt: Date.now(), dateIST: todayIST() };
-        return snap;
+      const rows=await beforeDeadline(fetchNseUniverse(),Date.now()+12000);
+      if(rows){
+        const stocks=normalizeScanRows(rows);
+        if(stocks.length>=10){
+          const universe=universeCache?.indexUsed;
+          const marketAsOf=universeCache?.marketAsOf??null;
+          const sessionDate=marketAsOf?istSession(Date.parse(marketAsOf)):null;
+          const expected=Number(universe?.match(/\d+$/)?.[0])||null;
+          return buildSnapshot(stocks.map(r=>({...r,quoteSession:sessionDate??undefined})),{source:'nse-live',provider:'NSE',universe,expected,
+            partial:universe!=='NIFTY 500'||stocks.length!==500,marketAsOf,sessionDate,mode:'unknown',fetchedAt:new Date(universeCache?.fetchedAt??Date.now()).toISOString()});
+        }
       }
-    } catch (e: any) {
-      console.warn('[market-snapshot] Yahoo batch failed:', e.message);
-    }
-
-    // All sources failed
-    console.error('[market-snapshot] all sources failed — returning empty');
-    return { gainers: [], losers: [], active: [], stocks: [], source: 'none' };
+    } catch {console.warn('[market-snapshot] NSE unavailable');}
+    try {
+      const raw=await fetchYahooUniverse();
+      // Never rank quotes from different trade sessions together.
+      const same=latestSession(raw,todayIST());
+      const stocks=normalizeScanRows(same.rows.map(row=>({symbol:row.symbol,meta:{companyName:row.name},lastPrice:row.price,
+        pChange:row.pct,change:row.change,totalTradedVolume:row.volume,yearHigh:row.high52,yearLow:row.low52}))).map(r=>({...r,quoteSession:same.sessionDate??undefined}));
+      if(stocks.length) return buildSnapshot(stocks,{source:'yahoo-fallback',provider:'Yahoo Finance',universe:'Yahoo NSE sample',expected:500,
+        partial:true,mode:'unknown',marketAsOf:null,sessionDate:same.sessionDate,fetchedAt:new Date(yahooUniverseCache?.fetchedAt??Date.now()).toISOString()});
+    } catch {console.warn('[market-snapshot] Yahoo unavailable');}
+    return {gainers:[],losers:[],active:[],stocks:[],source:'none'};
   })();
-
-  try { return await snapshotPromise; }
-  finally { snapshotPromise = null; }
+  try{return await snapshotPromise;}finally{snapshotPromise=null;}
 }
-
-// Cross-sectional scanner shares the same in-flight, cached NSE universe as Market Pulse.
-app.get('/api/market/scan', async (_req,res) => {
+app.get('/api/market/scan',async(_req,res)=>{
   try {
     const snap=await getMarketSnapshot();
-    const source=snap.source==='nse-live'?'NSE':'Yahoo fallback';
-    const universe=snap.universe ?? 'Unknown';
-    const expected=source==='NSE'?Number(universe.match(/\d+$/)?.[0])||null:500;
-    const stocks=snap.source==='nse-live'?snap.stocks:normalizeScanRows(snap.stocks.map(row=>({
-      symbol:row.symbol,meta:{companyName:row.name},lastPrice:row.price,pChange:row.pct,change:row.change,
-      totalTradedVolume:row.volume,yearHigh:row.high52,yearLow:row.low52
-    })));
-    if(!stocks.length) throw new Error('No usable equity snapshot');
-    res.json({success:true,source,universe,expected,count:stocks.length,partial:source!=='NSE'||expected===null||stocks.length<expected||universe!=='NIFTY 500',
-      fetchedAt:snap.fetchedAt,stocks});
-  } catch {
-    res.status(503).json({success:false,error:'Market universe is temporarily unavailable. Retry shortly.',stocks:[]});
-  }
+    if(!snap.stocks.length) throw new Error('No usable snapshot');
+    const source=snap.source==='nse-live'?'NSE':snap.source==='authorized-snapshot'?snap.provider:'Yahoo fallback';
+    res.json({success:true,...snapshotMeta(snap),source,stocks:snap.stocks});
+  } catch {res.status(503).json({success:false,error:'Market universe is temporarily unavailable. Retry shortly.',stocks:[]});}
 });
 
 // Derive response data identically in HTTP handlers and background warming.
 function snapshotMeta(snap: MarketSnapshot) {
-  return {source:snap.source,universe:snap.universe,count:snap.count,fetchedAt:snap.fetchedAt};
+  return {source:snap.source,provider:snap.provider,universe:snap.universe,count:snap.count,fetchedAt:snap.fetchedAt,expected:snap.expected,partial:snap.partial,marketAsOf:snap.marketAsOf,sessionDate:snap.sessionDate,mode:snap.mode};
 }
 function marketMoverResult(snap: MarketSnapshot) {
   return {gainers:snap.gainers.slice(0,15),losers:snap.losers.slice(0,15),
@@ -4592,7 +4585,7 @@ app.get('/api/market/52week', async (_req, res) => {
     const highs = nearExtremes(snap.stocks,'high').slice(0,15);
     const lows = nearExtremes(snap.stocks,'low').slice(0,15);
     const hasExtrema = snap.stocks.some(s => Number.isFinite(s.high52) || Number.isFinite(s.low52));
-    const result = { highs, lows, success: hasExtrema, source: snap.source, universe:snap.universe, count:snap.count, fetchedAt:snap.fetchedAt, thresholdPct: 2 };
+    const result = { highs, lows, success: hasExtrema, ...snapshotMeta(snap),thresholdPct:2 };
     if (result.success) cacheSet('market-52week', result);
     res.json(result);
   } catch (e: any) {
