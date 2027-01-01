@@ -47,6 +47,12 @@ globalThis.fetch = async input => {
         timestamp:[now-86400,now],indicators:{quote:[{close:[100,110]}]}
       }]}});
     }
+    if (url.pathname.endsWith('/SPLIT.NS')) return Response.json({chart:{result:[{
+      meta:{symbol:'SPLIT.NS',currency:'INR'},
+      timestamp:[now-2*86400,now-86400,now],
+      events:{splits:{[now-86400]:{date:now-86400,numerator:2,denominator:1}}},
+      indicators:{quote:[{close:[100,110,-1],open:[99,108,0],high:[102,112,0],low:[98,107,0]}]}
+    }]}});
     return Response.json({chart:{result:[{
       meta:{symbol:'TCS.NS',currency:'INR',fiftyTwoWeekHigh:125,fiftyTwoWeekLow:70},
       timestamp:[now-9*86400,now-2*86400,now-86400,now],
@@ -71,6 +77,11 @@ try {
   assert.deepEqual(hist.series.map(b=>b.price),[100,110]);
   assert.equal(hist.series[1].pctChange,10);
   assert.equal(hist.series[1].open,null);
+  const split = await (await get('stocks/history?symbol=SPLIT&range=1wk')).json();
+  assert.deepEqual(split.series.map(b=>b.price),[100,110]);
+  assert.deepEqual(split.series.map(b=>b.open),[99,108]);
+  assert.equal(split.series[1].pctChange,10);
+  assert.equal(split.priceBasis,'split-adjusted-price-ex-dividends');
   assert.equal((await get('stocks/history?symbol=TCS&range=bad')).status,400);
   const partial = await (await get('stocks/fundamentals?symbol=TCS')).json();
   assert.equal(partial.partial,true);

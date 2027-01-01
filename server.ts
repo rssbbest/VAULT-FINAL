@@ -1529,35 +1529,6 @@ async function fetchNseDailyByDateUncached(symbol: string): Promise<Map<string, 
   }
   return map;
 }
-function applySplitAdjustment(
-          points: { t: number; close: number; open: number | null; high: number | null; low: number | null }[],
-          splitEvents: Record<string, { date: number; numerator: number; denominator: number }> | undefined
-        ): void {
-          if (!splitEvents) return;
-          const splits = Object.values(splitEvents).sort((a, b) => a.date - b.date);
-          if (splits.length === 0) return;
-
-          // Walk points oldest-first. For each point, multiply by the cumulative
-          // adjustment factor of every split that happens AFTER this point's date —
-          // i.e. every point before a split gets scaled down to match the
-          // post-split share basis, exactly like a real adjusted chart.
-          for (const p of points) {
-            let factor = 1;
-            for (const s of splits) {
-              if (s.date > p.t && s.denominator > 0) {
-                factor *= s.numerator / s.denominator;
-              }
-            }
-            if (factor !== 1) {
-              p.close = p.close * factor;
-              if (p.open != null) p.open = p.open * factor;
-              if (p.high != null) p.high = p.high * factor;
-              if (p.low != null) p.low = p.low * factor;
-            }
-          }
-        }
-
-
 app.get('/api/stocks/history', async (req, res) => {
   const symbol = (req.query.symbol as string || '').trim().toUpperCase();
   if (!symbol) return res.status(400).json({ error: 'symbol is required' });
@@ -1619,20 +1590,8 @@ app.get('/api/stocks/history', async (req, res) => {
     const lows: number[] = quote0.low || [];
     const closes: number[] = quote0.close || [];
     const volumes: number[] = quote0.volume || [];
-    // Split/bonus-adjusted close, when Yahoo includes it. Raw `close` is the
-    // price that literally traded that day, but it is NOT adjusted for
-    // splits or bonus issues that happened AFTER that day. Comparing a raw
-    // close from before a split/bonus to today's raw close produces a
-    // percentage that has nothing to do with what an investor actually
-    // experienced — e.g. a 1:5 bonus issue makes every pre-bonus close look
-    // ~5x too high relative to today, which silently corrupts every growth %
-    // (1M/3M/1Y/3Y/ALL/...) that spans the corporate-action date. This is
-    // exactly why ranges could show non-monotonic/contradictory numbers like
-    // "3Y +7685%" being bigger than "ALL +6487%" — ALL time can never be
-    // smaller than 3Y since it starts further back; the raw-close discontinuity
-    // was the only thing that could produce that. `adjclose` is Yahoo's
-    // continuous, corporate-action-adjusted series and is what every % growth
-    // figure should be computed from.
+    // Yahoo chart OHLC is already split-adjusted; adjclose additionally accounts for distributions.
+    // Preserve the provider's price-return basis; never apply split events again.
     const points = timestamps
       .map((t, i) => ({
         t,
@@ -1642,13 +1601,10 @@ app.get('/api/stocks/history', async (req, res) => {
         close: closes[i],
         volume: volumes[i] ?? null,
       }))
-      .filter(p => typeof p.close === 'number');
+      .filter(p => Number.isFinite(p.t) && p.t > 0 && Number.isFinite(p.close) && p.close > 0)
+      .sort((a,b) => a.t-b.t);
 
     if (points.length === 0) throw new Error('No valid close prices in range');
-
-    // Adjust for splits/bonuses ONLY (not dividends) — see applySplitAdjustment
-    // above for why this is necessary even after removing Yahoo's adjclose.
-    applySplitAdjustment(points, result.events?.splits);
 
     // ---------------------------------------------------------------------
     // True intraday (5-minute candles, 1d range): keep every tick from the
@@ -1689,7 +1645,7 @@ app.get('/api/stocks/history', async (req, res) => {
         };
       });
 
-      const historyResult = { symbol, range: rangeKey, series: finalSeries, source: 'yahoo-finance-intraday', success: true };
+      const historyResult = { symbol, range: rangeKey, series: finalSeries, source: 'yahoo-finance-intraday', interval, priceBasis: 'split-adjusted-price-ex-dividends', success: true };
       cacheSet(historyCacheKey, historyResult);
       return res.json(historyResult);
     }
@@ -1742,18 +1698,6 @@ app.get('/api/stocks/history', async (req, res) => {
       .map(([, point]) => point).sort((a,b) => a.t - b.t);
     if (!dedupedPoints.length) throw new Error('No bars in requested period');
     const series = dedupedPoints.map((p, i) => {
-      // Zerodha's price chart (and NSE/BSE data feeds generally) plots the
-      // raw traded close with NO dividend adjustment. Yahoo's `adjclose` is
-      // total-return adjusted — it backs out every dividend paid since that
-      // bar, not just splits/bonuses — so using it as `price`/pctChange
-      // basis made this chart's growth % diverge from Zerodha, including
-      // flipping the sign entirely on stocks with meaningful dividend
-      // history over the selected window (confirmed on IDEAFORGE). Raw
-      // `close` is the correct, Zerodha-matching basis for both price and
-      // %change. A real stock split/bonus inside a window will still show
-      // as a genuine jump in the series — that's expected and matches what
-      // Zerodha's own chart shows too, since it doesn't back-adjust for
-      // corporate actions either.
       const price = p.close;
       const prevClose = i > 0 ? dedupedPoints[i - 1].close : price;
       const pctChange = prevClose ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0;
@@ -1773,7 +1717,7 @@ app.get('/api/stocks/history', async (req, res) => {
     // 1d, which is now true same-day intraday data — they no longer overlap)
     const finalSeries = series;
 
-    const historyResult = { symbol, range: rangeKey, series: finalSeries, source: 'yahoo-finance', success: true };
+    const historyResult = { symbol, range: rangeKey, series: finalSeries, source: 'yahoo-finance', interval, priceBasis: 'split-adjusted-price-ex-dividends', success: true };
     cacheSet(historyCacheKey, historyResult);
     res.json(historyResult);
   } catch (error: any) {

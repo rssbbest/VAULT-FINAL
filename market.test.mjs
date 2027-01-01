@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { computeTechnicals } from './src/utils/stockUtils.ts';
+import { computeTechnicals, calendarYtdReturn, chartOverlays } from './src/utils/stockUtils.ts';
 import { startDate } from './src/utils/window.ts';
 const now = Date.parse('2024-03-31T10:00:00Z');
 assert.equal(startDate('1mo',now),'2024-02-29');
@@ -7,7 +7,7 @@ assert.equal(startDate('1wk',now),'2024-03-25');
 assert.equal(startDate('15d',now),'2024-03-17');
 assert.equal(startDate('ytd',Date.parse('2024-12-31T18:30Z')),'2025-01-01');
 assert.throws(()=>startDate('bad'));
-const daily = Array.from({length:220},(_,i)=>({price:i+10,high:i+12,low:i+8,date:String(i),pctChange:0}));
+const daily = Array.from({length:220},(_,i)=>({price:i+10,high:i+12,low:i+8,date:new Date(Date.UTC(2024,0,1+i)).toISOString().slice(0,10),pctChange:0}));
 const t = computeTechnicals({'1y':daily,max:daily.slice(0,40)});
 assert.equal(t.rangeUsed,'1y');
 assert.equal(t.sma20,219.5);
@@ -53,3 +53,19 @@ assert.deepEqual(fallback,[
   {date:'2026-12-30',fii:{buy:null,sell:null,net:null},dii:{buy:null,sell:null,net:6748.13}}
 ]);
 console.log('Institutional flow regression assertions passed');
+
+const reference = Array.from({length:80},(_,i)=>{
+  const price=100+(i%7)*1.7+i*.23-(i%5)*.9;
+  return {date:new Date(Date.UTC(2024,0,1+i)).toISOString().slice(0,10),price,high:price+1.2+(i%3)*.4,low:price-.8-(i%4)*.3,pctChange:0};
+});
+const actual=computeTechnicals({'1y':reference});
+for (const [key,expected] of Object.entries({sma20:119.285,ema20:118.75,rsi14:49.9,macd:1.13,macdSignal:1.55,macdHistogram:-0.42,atr14:4.67,adx14:9.65,stochasticK:23.90,stochasticD:21.35,williamsR:-76.10,cci20:-33.99,bollingerUpper:126.59,bollingerLower:111.98,volatilityAnnualizedPct:62.00})) {
+  assert.ok(typeof actual[key]==='number' && Math.abs(actual[key]-expected)<=0.011,key+': '+actual[key]+' vs '+expected);
+}
+assert.equal(computeTechnicals({'1y':reference.map((p,i)=>i===5?{...p,price:NaN}:p)}),null);
+assert.equal(computeTechnicals({'1y':reference.map((p,i)=>i===79?{...p,high:p.price-1}:p)}).atr14,null);
+assert.equal(chartOverlays(reference,'EMA20').get(reference.at(-5).date).ma,computeTechnicals({'1y':reference.slice(0,-4)}).ema20);
+assert.equal(chartOverlays(reference,'BB20').get(reference.at(-1).date).bbUpper,actual.bollingerUpper);
+assert.equal(calendarYtdReturn([{date:'2026-12-31',price:100},{date:'2027-01-01',price:110}],'2027-01-01'),10);
+assert.equal(calendarYtdReturn([{date:'2027-01-01',price:110}],'2027-01-01'),null);
+console.log('Independent numerical and corporate-action basis regression assertions passed');
