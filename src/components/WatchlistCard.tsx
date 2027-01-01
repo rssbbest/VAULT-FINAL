@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import { X, ChevronRight, Loader2, AlertTriangle, TrendingUp, TrendingDown, BarChart2 } from 'lucide-react';
-import type { Quote } from '../types';
+import type { WatchlistQuote } from '../utils/quotePresentation';
 
 interface WatchlistCardProps {
   symbol: string;
-  prefetchedQuote?: any | null;
+  prefetchedQuote?: WatchlistQuote | null;
   onSelect: () => void;
   onRemove: () => void;
 }
@@ -41,18 +41,8 @@ interface WatchlistCardProps {
 // ---------------------------------------------------------------------------
 
 export default function WatchlistCard({ symbol, prefetchedQuote, onSelect, onRemove }: WatchlistCardProps) {
-  const [quote, setQuote] = useState<Quote | null>(prefetchedQuote || null);
-  const [loading, setLoading] = useState(!prefetchedQuote);
-
-  // The only thing that ever ends "loading" now: the real quote arriving
-  // from the server (via the batched quote-stream in App.tsx), whether it
-  // succeeded or failed. No client-side timer, no independent fallback.
-  useEffect(() => {
-    if (prefetchedQuote) {
-      setQuote(prefetchedQuote);
-      setLoading(false);
-    }
-  }, [prefetchedQuote]);
+  const quote = prefetchedQuote ?? null;
+  const loading = !quote;
 
   const displayChgPct = quote?.success ? quote.chgPct ?? null : null;
   const isPositive = displayChgPct === null ? null : displayChgPct >= 0;
@@ -109,13 +99,16 @@ export default function WatchlistCard({ symbol, prefetchedQuote, onSelect, onRem
                 {isPositive ? '+' : ''}{displayChgPct}%
               </span>
             </div>
+            <p className="text-[10px] font-tape text-[var(--color-ink-soft)]">
+              Session {quote.quoteDate ?? 'unknown'} · {quote.refreshFailed ? 'Last available — refresh failed' : 'Latest received'}
+            </p>
             {/* Day range mini bar — bar position and L/H labels always come from the same pair of numbers */}
-            {rangeHigh != null && rangeLow != null && (
+            {rangeHigh != null && rangeLow != null && Number.isFinite(rangeHigh) && Number.isFinite(rangeLow) && rangeHigh > rangeLow && quote.ltp >= rangeLow && quote.ltp <= rangeHigh && (
               <div className="space-y-0.5">
                 <div className="w-full h-1 bg-[var(--color-rule)] rounded-full overflow-hidden">
                   <div
                     className={`h-full rounded-full ${isPositive ? 'bg-[var(--color-ledger-green)]' : 'bg-[var(--color-brick)]'}`}
-                    style={{ width: `${Math.max(5, Math.min(95, ((quote.ltp - rangeLow) / Math.max(0.01, rangeHigh - rangeLow)) * 100))}%` }}
+                    style={{ width: `${((quote.ltp - rangeLow) / (rangeHigh - rangeLow)) * 100}%` }}
                   />
                 </div>
                 <div className="flex justify-between text-[10px] text-[var(--color-ink-soft)] font-tape">
