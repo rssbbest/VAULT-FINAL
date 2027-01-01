@@ -3,7 +3,12 @@
 export class BoundedCache<T> {
   private entries = new Map<string,{value:T;bytes:number}>();
   private bytes = 0;
-  constructor(private maxEntries:number,private maxBytes:number,private maxEntryBytes:number) {}
+  private maxEntries:number;
+  private maxBytes:number;
+  private maxEntryBytes:number;
+  constructor(maxEntries:number,maxBytes:number,maxEntryBytes:number) {
+    this.maxEntries=maxEntries; this.maxBytes=maxBytes; this.maxEntryBytes=maxEntryBytes;
+  }
   get size(){return this.entries.size;}
   get serializedBytes(){return this.bytes;}
   get(key:string):T|undefined {
