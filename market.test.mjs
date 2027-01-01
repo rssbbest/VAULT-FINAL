@@ -145,3 +145,15 @@ assert.equal(quotedSessionRow(q,[current]),null);
 assert.equal(quotedSessionRow(q,[prior]).date,'2024-03-04');
 assert.equal(quotedSessionRow({...q,quoteDate:'2024-02-28'},[prior]),null);
 console.log('Dated quote and pivot regressions passed');
+
+import {parseQuoteSymbols,quotePeriodReturns} from './src/utils/quotePeriodReturns.ts';
+const quoteBars=[{date:'2023-03-03',price:80},{date:'2023-12-29',price:100},{date:'2024-01-02',price:110},{date:'2024-03-05',price:999}];
+assert.deepEqual(quotePeriodReturns('2024-03-04',120,quoteBars),{ytdPct:20,oneYearPct:50});
+assert.deepEqual(quotePeriodReturns('2024-03-04',120,quoteBars.slice(2)),{ytdPct:null,oneYearPct:null});
+assert.deepEqual(quotePeriodReturns('2024-01-02',110,[{date:'2023-12-29',price:100}]),{ytdPct:10,oneYearPct:null});
+assert.deepEqual(parseQuoteSymbols('tcs,M&M,TCS',false),['TCS','M&M']);
+assert.equal(parseQuoteSymbols('TCS/INFY',false),null);
+assert.equal(parseQuoteSymbols(['TCS'],false),null);
+assert.equal(parseQuoteSymbols(Array.from({length:201},(_,i)=>'B'+i).join(','),false),null);
+assert.equal(parseQuoteSymbols(Array.from({length:11},(_,i)=>'B'+i).join(','),true),null);
+console.log('Quote period returns and request limit regressions passed');

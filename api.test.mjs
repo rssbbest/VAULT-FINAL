@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import {quoteReturnBounds} from './src/utils/quotePeriodReturns.ts';
 const request = globalThis.fetch;
 const now = Math.floor(Date.now()/1000);
 const tickers = ['M&M','TCS','INFY', ...Array.from({length:20},(_,i)=>'TEST'+i)];
 process.env.PORT='4142';
 process.env.NODE_ENV='production';
-let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0;
+let pageCalls=0,activeCharts=0,peakCharts=0,bulkFailures=0,extraCharts=0;
 const chartCalls = new Map();
 globalThis.fetch = async input => {
   const url = new URL(input);
@@ -44,6 +45,17 @@ globalThis.fetch = async input => {
     }))}});
   }
   if (url.pathname.startsWith('/v8/finance/chart/')) {
+    if (url.pathname.endsWith('/EXTRA.NS')) {
+      extraCharts++;
+      const meta={symbol:'EXTRA.NS',currency:'INR',regularMarketTime:now,regularMarketPrice:110};
+      if(url.searchParams.has('period1')) {
+        const session=new Date(now*1000+19800000).toISOString().slice(0,10);
+        const {yearStart,anniversary}=quoteReturnBounds(session);
+        const dates=[...new Set([yearStart,anniversary].map(d=>Math.floor(Date.parse(d+'T00:00:00Z')/1000)-86400))].sort((a,b)=>a-b);
+        return Response.json({chart:{result:[{meta,timestamp:dates,indicators:{quote:[{close:dates.map(()=>100)}]}}]}});
+      }
+      return Response.json({chart:{result:[{meta,timestamp:[now-86400,now],indicators:{quote:[{close:[100,110]}]}}]}});
+    }
     if (url.pathname.includes('/NSE')) return new Response('missing',{status:404});
     if (url.pathname.includes('/INRWRONG')) return Response.json({chart:{result:[{meta:{symbol:'TCS.NS',currency:'USD',regularMarketTime:now,regularMarketPrice:110},timestamp:[now-86400,now],indicators:{quote:[{close:[100,110]}]}}]}});
     if (url.pathname.includes('/LOAD')) {
@@ -109,11 +121,30 @@ try {
   assert.equal((await get('stocks/fundamentals?symbol=INVALIDFUND')).status,502);
   assert.equal((await get('stocks/fundamentals?symbol=WRONGFUND')).status,502);
   assert.equal((await get('stocks/fundamentals?symbol=INVALID%2FTEST')).status,400);
+  for (const path of ['stocks/quote','stocks/quote-stream']) {
+    assert.equal((await get(path+'?symbols=TCS%2FINFY')).status,400);
+    assert.equal((await get(path+'?symbols='+Array.from({length:201},(_,i)=>'B'+i).join(','))).status,400);
+    assert.equal((await get(path+'?includeExtras=true&symbols='+Array.from({length:11},(_,i)=>'B'+i).join(','))).status,400);
+  }
+  const dup = await (await get('stocks/quote?symbols=tcs,TCS')).json();
+  assert.deepEqual(Object.keys(dup.quotes),['TCS']);
   const stream = await (await get('stocks/quote-stream?symbols='+encodeURIComponent(tickers.join(',')))).text();
   const rows = stream.split('\n').filter(x=>x.startsWith('data: {')).map(x=>JSON.parse(x.slice(6))).filter(x=>x.symbol);
   assert.deepEqual(rows.map(x=>x.symbol).sort(),[...tickers].sort());
   assert.ok(rows.every(x=>x.quote.chgPct===10));
   assert.ok(stream.includes('event: done'));
+  const basicExtra=await (await get('stocks/quote?symbols=EXTRA')).json();
+  assert.equal(basicExtra.quotes.EXTRA.ytdPct,null);
+  const enriched=await (await get('stocks/quote?symbols=EXTRA&includeExtras=true')).json();
+  assert.equal(enriched.quotes.EXTRA.ytdPct,10);
+  assert.equal(enriched.quotes.EXTRA.oneYearPct,10);
+  assert.equal(extraCharts,2);
+  const enrichedAgain=await (await get('stocks/quote?symbols=EXTRA&includeExtras=true')).json();
+  assert.equal(enrichedAgain.quotes.EXTRA.ytdPct,10);
+  assert.equal(extraCharts,2);
+  const enrichedStream=await (await get('stocks/quote-stream?symbols=EXTRA&includeExtras=true')).text();
+  assert.ok(enrichedStream.includes('"ytdPct":10'));
+  assert.equal(extraCharts,2);
   const invalidQuotes = await (await get('stocks/quote?symbols=NSEOK,NSENOPREV,NSENODATE,NSEWRONG,INRWRONG')).json();
   assert.equal(invalidQuotes.quotes.NSEOK.success,true);
   assert.equal(invalidQuotes.quotes.NSEOK.chgPct,10);

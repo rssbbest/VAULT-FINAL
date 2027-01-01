@@ -1,6 +1,7 @@
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
+import { parseQuoteSymbols,quoteReturnBounds,quotePeriodReturns } from './src/utils/quotePeriodReturns';
 import { normalizeNseFlows, normalizeTrendlyneFlows, parseCrore as parseFinancialNumber } from './src/utils/institutionalFlows';
 import express from 'express';
 import path from 'path';
@@ -923,56 +924,25 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
     }
 
 
-    // Compute YTD % change: fetch ytd range in background and return separately.
-    // We use 52W high/low to derive a rough 1Y anchor, but for accurate YTD we
-    // fire a quick parallel fetch against the ytd range. We do NOT block this
-    // endpoint on it — we return a best-effort value or null.
-    //
-    // CORRECTED: this used to pass Yahoo's own `range=ytd` keyword straight
-    // through, trusting its server-side "since Jan 1" math. Confirmed on
-    // IDEAFORGE that Yahoo's `ytd` keyword can silently return the exact
-    // same window as `range=1y` for a given ticker — the app was showing
-    // an identical % for the YTD and 1Y badges, which is otherwise
-    // essentially impossible (real YTD tracks close to the 6M figure, not
-    // 1Y). Fix: build the YTD window explicitly from Jan 1 00:00 IST via
-    // period1/period2, exactly like /api/stocks/history now does, instead
-    // of relying on Yahoo's keyword at all.
-    const nowISTForYtd = new Date(Date.now() + IST_OFFSET_MS);
-    const jan1ISTForYtd = Date.UTC(nowISTForYtd.getUTCFullYear(), 0, 1, 0, 0, 0) - IST_OFFSET_MS;
-    const ytdPeriod1 = Math.floor(jan1ISTForYtd / 1000);
-    const ytdPeriod2 = Math.floor(Date.now() / 1000);
+    // Enriched price returns need the last completed prior-year session and
+    // the anniversary (or previous trading session), not the first bar in
+    // a provider's arbitrary history window. Both anchors share one chart.
     let ytdPct: number | null = null;
     let oneYearPct: number | null = null;
-    // PERF: these 2 fetches (YTD chart + 1Y chart) are the biggest single
-    // contributor to per-symbol request count and aren't used anywhere in
-    // the watchlist UI. Only pay for them when the caller opted in via
-    // includeExtras (e.g. a single-symbol detail page that displays YTD/1Y).
-    if (includeExtras) {
+    if(includeExtras) {
       try {
-        const [ytdRes, yrRes] = await Promise.allSettled([
-          fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&period1=${ytdPeriod1}&period2=${ytdPeriod2}`, { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(4000) }),
-          fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=1y`, { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(4000) }),
-        ]);
-        if (ytdRes.status === 'fulfilled' && ytdRes.value.ok) {
-          const ytdJson: any = await ytdRes.value.json();
-          // Use raw `close` only — matches Zerodha/NSE's own charts, which
-          // don't back out dividends the way Yahoo's `adjclose` does. See
-          // the identical fix and rationale in /api/stocks/history above.
-          const ytdCloseArr: number[] = ytdJson?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? [];
-          const ytdValid = ytdCloseArr.filter((c: any) => typeof c === 'number' && !isNaN(c));
-          if (ytdValid.length >= 2) {
-            ytdPct = Number((((ltp - ytdValid[0]) / ytdValid[0]) * 100).toFixed(2));
+        const bounds=quoteReturnBounds(quoteDate);
+        const response=await scheduleExternalApiCall(() => fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&period1=${bounds.period1}&period2=${bounds.period2}`,{headers:BROWSER_HEADERS,signal:AbortSignal.timeout(5000)}),'high');
+        if(response.ok) {
+          const data:any=await response.json();
+          const chart=data?.chart?.result?.[0];
+          if(chart?.meta?.symbol===ticker && chart.meta.currency==='INR') {
+            const closes=chart.indicators?.quote?.[0]?.close ?? [];
+            const bars=(chart.timestamp??[]).flatMap((time:unknown,i:number)=>validQuoteEpoch(time)&&typeof closes[i]==='number'&&quotePositive(closes[i])!==null ? [{date:istDateKeyFromEpoch(time),price:closes[i]}]:[]);
+            ({ytdPct,oneYearPct}=quotePeriodReturns(quoteDate,ltp,bars));
           }
         }
-        if (yrRes.status === 'fulfilled' && yrRes.value.ok) {
-          const yrJson: any = await yrRes.value.json();
-          const yrCloseArr: number[] = yrJson?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? [];
-          const yrValid = yrCloseArr.filter((c: any) => typeof c === 'number' && !isNaN(c));
-          if (yrValid.length >= 2) {
-            oneYearPct = Number((((ltp - yrValid[0]) / yrValid[0]) * 100).toFixed(2));
-          }
-        }
-      } catch (_) { /* non-fatal — fields remain null */ }
+      } catch { /* optional return remains unavailable */ }
     }
 
     const quoteResult = {
@@ -995,6 +965,7 @@ async function fetchQuoteForSymbol(symbol: string, includeExtras: boolean): Prom
       success: true,
     };
     cacheSet(`quote-${symbol}`, quoteResult);
+    if (includeExtras) cacheSet(`quote-extra-${symbol}`, quoteResult);
     return quoteResult;
   } catch (err: any) {
     // DIAGNOSTIC: same reasoning as the batch-quote catch above — log the
@@ -1273,10 +1244,10 @@ async function fetchQuotesBatched(symbols: string[], onSymbolReady: (symbol:stri
 }
 
 app.get('/api/stocks/quote', async (req, res) => {
-  const symbolsQuery = req.query.symbols as string;
-  if (!symbolsQuery) return res.json({ quotes: {} });
-
-  const symbols = symbolsQuery.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+  const includeExtras = req.query.includeExtras === 'true';
+  const symbols = parseQuoteSymbols(req.query.symbols,includeExtras);
+  if(symbols===null) {res.status(400).json({error:'Invalid ticker list; maximum 200 unique symbols (10 enriched).'});return;}
+  if(!symbols.length) return res.json({quotes:{}});
   const results: Record<string, any> = {};
 
   // PERF: dayOpen (v7 call) and ytdPct/oneYearPct (2 extra chart calls) are
@@ -1291,8 +1262,6 @@ app.get('/api/stocks/quote', async (req, res) => {
   // (e.g. a stock detail page hitting this same endpoint for one symbol)
   // must now add `&includeExtras=true` to its request to keep getting those
   // fields — otherwise they'll silently come back as null.
-  const includeExtras = req.query.includeExtras === 'true';
-
   // This is the live last-traded-price feed, so the cache here is short —
   // long enough to dedupe rapid repeat calls (e.g. switching between the
   // watchlist and screener tabs re-requests overlapping symbols within a
@@ -1309,7 +1278,7 @@ app.get('/api/stocks/quote', async (req, res) => {
   const QUOTE_TTL = 45 * 1000;
   const uncachedSymbols: string[] = [];
   for (const symbol of symbols) {
-    const cached = cacheGet<any>(`quote-${symbol}`, QUOTE_TTL);
+    const cached = cacheGet<any>(`quote-${includeExtras?'extra-':''}${symbol}`, QUOTE_TTL);
     if (cached) results[symbol] = cached;
     else uncachedSymbols.push(symbol);
   }
@@ -1348,9 +1317,9 @@ app.get('/api/stocks/quote', async (req, res) => {
 const QUOTE_STREAM_CONCURRENCY = 8;
 
 app.get('/api/stocks/quote-stream', async (req, res) => {
-  const symbolsQuery = req.query.symbols as string;
   const includeExtras = req.query.includeExtras === 'true';
-  const symbols = (symbolsQuery || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+  const symbols = parseQuoteSymbols(req.query.symbols,includeExtras);
+  if(symbols===null) {res.status(400).json({error:'Invalid ticker list; maximum 200 unique symbols (10 enriched).'});return;}
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1371,7 +1340,7 @@ app.get('/api/stocks/quote-stream', async (req, res) => {
   const QUOTE_TTL = 45 * 1000;
   const toFetch: string[] = [];
   for (const symbol of symbols) {
-    const cached = cacheGet<any>(`quote-${symbol}`, QUOTE_TTL);
+    const cached = cacheGet<any>(`quote-${includeExtras?'extra-':''}${symbol}`, QUOTE_TTL);
     if (cached) send(symbol, cached); // cached symbols stream back instantly
     else toFetch.push(symbol);
   }
