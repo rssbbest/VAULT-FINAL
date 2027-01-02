@@ -3412,11 +3412,7 @@ app.get('/api/news/top', async (_req, res) => {
   } catch { res.status(503).json({news:[], error:'News unavailable'}); }
 });
 
-// Cache-bust kept for backwards compat
-app.post('/api/news/flush-cache', (_req, res) => {
-  memCache.delete('news-top');
-  res.json({ ok: true });
-});
+// News cache invalidation is internal only; normal TTL handles refresh.
 
 // ---------------------------------------------------------------------------
 // Watchlist news — fetches news for all symbols in a watchlist in parallel
@@ -5549,11 +5545,7 @@ async function warmMarketCaches(): Promise<void> {
   await Promise.allSettled(WARM_KEYS.map(({ fn }) => fn().catch(() => {/* silent */})));
 }
 
-app.post('/api/market/warm', (_req, res) => {
-  // Respond immediately — warming is fully background
-  res.json({ ok: true });
-  warmMarketCaches().catch(() => {/* silent */});
-});
+// Market warmup is internal only; startup and normal cache refresh handle it.
 
 // ---------------------------------------------------------------------------
 // /api/chat — server-side LLM proxy with multi-provider, multi-key fallback.
