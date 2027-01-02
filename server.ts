@@ -1,3 +1,4 @@
+import { transactionNumber, transactionSide, validDeal, validInsider } from './src/utils/transactionValidation';
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
@@ -1838,10 +1839,11 @@ app.get('/api/stocks/deals', async (req, res) => {
     const deals: any[] = [];
 
     const mapRow = (r: any, dealType: 'Bulk' | 'Block') => ({
+      symbol: r.BD_SYMBOL ?? r.symbol,
       client: r.BD_CLIENT_NAME || r.clientName || r.client_name || r.client || '—',
-      type: (r.BD_BUY_SELL || r.buyOrSell || r.buy_sell || '').toUpperCase(),
-      qty: Number(r.BD_QTY_TRD || r.quantityTraded || r.quantity_traded || r.qty) || 0,
-      price: Number(r.BD_TP_WATP || r.tradePrice || r.trade_price || r.price) || 0,
+      type: transactionSide(r.BD_BUY_SELL ?? r.buyOrSell ?? r.buy_sell),
+      qty: transactionNumber(r.BD_QTY_TRD || r.quantityTraded || r.quantity_traded || r.qty),
+      price: transactionNumber(r.BD_TP_WATP || r.tradePrice || r.trade_price || r.price),
       date: r.BD_DT_DATE || r.dealDate || r.deal_date || r.date || '—',
       dealType,
     });
@@ -1849,7 +1851,7 @@ app.get('/api/stocks/deals', async (req, res) => {
     if (bulkRows.status === 'fulfilled') {
       bulkRows.value
         .filter((r: any) => (r.BD_SYMBOL || r.symbol || '').toUpperCase() === symbol)
-        .forEach((r: any) => deals.push(mapRow(r, 'Bulk')));
+        .map((r:any)=>mapRow(r,'Bulk')).filter(validDeal).forEach(r=>deals.push(r));
     } else {
       console.warn(`[deals] ${symbol}: bulk_deals fetch failed:`, bulkRows.reason?.message);
     }
@@ -1857,7 +1859,7 @@ app.get('/api/stocks/deals', async (req, res) => {
     if (blockRows.status === 'fulfilled') {
       blockRows.value
         .filter((r: any) => (r.BD_SYMBOL || r.symbol || '').toUpperCase() === symbol)
-        .forEach((r: any) => deals.push(mapRow(r, 'Block')));
+        .map((r:any)=>mapRow(r,'Block')).filter(validDeal).forEach(r=>deals.push(r));
     } else {
       console.warn(`[deals] ${symbol}: block_deals fetch failed:`, blockRows.reason?.message);
     }
@@ -4840,7 +4842,7 @@ async function fetchTrendlyneInsiderTrading(): Promise<any[]> {
   const html = await tlFetchHtml('https://trendlyne.com/equity/group-insider-trading-sast/');
   if (!html) return [];
   const rows = tlExtractRows(html).filter(r => r.length >= 10);
-  const num = (s: string) => { const n = parseFloat((s || '').replace(/[,₹\s]/g, '')); return isNaN(n) ? 0 : n; };
+  const num = (s: string) => transactionNumber(s) ?? NaN;
   const out = rows.map(cells => {
     const stock = tlFirstAnchor(cells[0]);
     return {
@@ -4848,13 +4850,13 @@ async function fetchTrendlyneInsiderTrading(): Promise<any[]> {
       name: stock.text,
       clientName: tlStripTags(cells[1] ?? ''),
       category: tlStripTags(cells[2] ?? ''),
-      buySell: /acqui|buy|purchase/i.test(tlStripTags(cells[3] ?? '')) ? 'BUY' : 'SELL',
+      buySell: transactionSide(tlStripTags(cells[3] ?? '')),
       qty: num(tlStripTags(cells[5] ?? '')),
       valueCr: num(tlStripTags(cells[9] ?? '')) / 1e7,
       date: tlStripTags(cells[4] ?? ''),
       exchange: 'NSE/BSE',
     };
-  }).filter(r => r.name);
+  }).filter(validInsider);
   if (out.length > 0) console.log(`[trendlyne] insider-trading: parsed ${out.length} rows`);
   return out;
 }
@@ -4867,7 +4869,7 @@ async function fetchTrendlyneBulkBlockDeals(): Promise<{ block: any[]; bulk: any
   const html = await tlFetchHtml('https://trendlyne.com/portfolio/bulk-block-deals/');
   if (!html) return empty;
   const rows = tlExtractRows(html).filter(r => r.length >= 9);
-  const num = (s: string) => { const n = parseFloat((s || '').replace(/[,₹\s]/g, '')); return isNaN(n) ? 0 : n; };
+  const num = (s: string) => transactionNumber(s) ?? NaN;
   const mapped = rows.map(cells => {
     const stock = tlFirstAnchor(cells[0]);
     const price = num(tlStripTags(cells[6] ?? ''));
@@ -4877,14 +4879,14 @@ async function fetchTrendlyneBulkBlockDeals(): Promise<{ block: any[]; bulk: any
       symbol: stock.slug || stock.text,
       name: stock.text,
       clientName: tlStripTags(cells[1] ?? ''),
-      buySell: /purchase|buy/i.test(tlStripTags(cells[4] ?? '')) ? 'BUY' : 'SELL',
+      buySell: transactionSide(tlStripTags(cells[4] ?? '')),
       qty,
       price,
-      value: Math.round(qty * price),
+      value: qty * price,
       remarks: tlStripTags(cells[2] ?? ''), // exchange (NSE/BSE) shown as remarks
       dealType: tlStripTags(cells[3] ?? ''),
     };
-  }).filter(r => r.name);
+  }).filter(validDeal);
   const block = mapped.filter(r => /block/i.test(r.dealType));
   const bulk  = mapped.filter(r => /bulk/i.test(r.dealType));
   if (block.length + bulk.length > 0) {
@@ -4896,8 +4898,8 @@ async function fetchTrendlyneBulkBlockDeals(): Promise<{ block: any[]; bulk: any
   // both tabs rather than leaving one tab blank (same pattern used elsewhere
   // in this file for the NSE path).
   return {
-    block: block.length > 0 ? block : mapped,
-    bulk:  bulk.length  > 0 ? bulk  : mapped,
+    block,
+    bulk,
   };
 }
 
@@ -5265,14 +5267,14 @@ app.get('/api/market/block-deals', async (_req, res) => {
     const tlData = tlResult.status === 'fulfilled' ? tlResult.value : { block: [] as any[], bulk: [] as any[] };
 
     const mapNseRow = (r: any) => {
-      const qty = Number(r.BD_QTY_TRD ?? r.qty ?? r.quantityTraded ?? 0);
-      const price = Number(r.BD_TP_WATP ?? r.watp ?? r.tradePrice ?? r.price ?? 0);
+      const qty = transactionNumber(r.BD_QTY_TRD ?? r.qty ?? r.quantityTraded) ?? NaN;
+      const price = transactionNumber(r.BD_TP_WATP ?? r.watp ?? r.tradePrice ?? r.price) ?? NaN;
       return {
         date: r.BD_DT_DATE ?? r.date ?? r.mTIMESTAMP ?? '',
         symbol: r.BD_SYMBOL ?? r.symbol ?? '',
         name: r.BD_SCRIP_NAME ?? r.name ?? r.BD_SYMBOL ?? r.symbol ?? '',
         clientName: r.BD_CLIENT_NAME ?? r.clientName ?? r.client ?? '—',
-        buySell: (r.BD_BUY_SELL ?? r.buySell ?? '').toString().toUpperCase(),
+        buySell: transactionSide(r.BD_BUY_SELL ?? r.buySell),
         qty,
         price,
         value: qty * price,
@@ -5280,20 +5282,16 @@ app.get('/api/market/block-deals', async (_req, res) => {
       };
     };
 
-    const nseBlock = nseBlockRows.map(mapNseRow).filter((r: any) => r.symbol);
-    const nseBulk = nseBulkRows.map(mapNseRow).filter((r: any) => r.symbol);
-    const tlBulk = (tlData.bulk.length > 0 ? tlData.bulk : tlData.block);
+    const nseBlock = nseBlockRows.map(mapNseRow).filter(validDeal);
+    const nseBulk = nseBulkRows.map(mapNseRow).filter(validDeal);
+    const tlBulk = tlData.bulk;
     const tlBlock = tlData.block.length > 0 ? tlData.block : [];
 
     // Merge: prefer NSE rows, fill in with Trendlyne rows NSE didn't already cover
     let block = [...nseBlock, ...tlBlock.filter((r: any) => !nseBlock.find((n: any) => n.symbol === r.symbol))];
     let bulk  = [...nseBulk, ...tlBulk.filter((r: any) => !nseBulk.find((n: any) => n.symbol === r.symbol))];
 
-    if (block.length === 0 && bulk.length === 0) {
-      const news = await fetchBlockDealsFromNews();
-      block = news.block;
-      bulk  = news.bulk;
-    }
+
 
     const result = { block, bulk, success: block.length > 0 || bulk.length > 0 };
     if (result.success) cacheSet('market-block-deals', result);
@@ -5358,12 +5356,12 @@ async function fetchTickertapeInsiderData(): Promise<any[]> {
         symbol: r.ticker ?? r.symbol ?? r.nseSym ?? '',
         name: r.acquirer ?? r.person ?? r.name ?? '—',
         category: r.personCategory ?? r.category ?? '—',
-        buySell: (r.transactionType ?? r.buySell ?? '').toString().toUpperCase().includes('BUY') ? 'BUY' : 'SELL',
-        qty: Number(r.secTraded ?? r.quantity ?? r.qty ?? 0),
-        valueCr: Number(r.value ?? r.tradeValue ?? 0) / 1e7,
+        buySell: transactionSide(r.transactionType ?? r.buySell),
+        qty: (transactionNumber(r.secTraded ?? r.quantity ?? r.qty) ?? NaN),
+        valueCr: (transactionNumber(r.value ?? r.tradeValue) ?? NaN) / 1e7,
         date: r.date ?? r.disclosureDate ?? '',
         exchange: 'NSE',
-      }));
+      })).filter(validInsider);
     } catch (e: any) {
       console.warn(`[insider/tickertape] ${url} failed:`, e.message);
     }
@@ -5387,9 +5385,9 @@ async function fetchScreenerInsiderData(): Promise<any[]> {
       symbol: r.company?.ticker ?? r.symbol ?? '',
       name: r.acquirer ?? r.person_name ?? r.name ?? '—',
       category: r.person_category ?? r.category ?? '—',
-      buySell: (r.buy_sell ?? r.transaction_type ?? '').toString().toUpperCase().includes('BUY') ? 'BUY' : 'SELL',
-      qty: Number(r.no_of_shares ?? r.quantity ?? 0),
-      valueCr: Number(r.value ?? r.trade_value ?? 0) / 1e7,
+      buySell: transactionSide(r.buy_sell ?? r.transaction_type),
+      qty: (transactionNumber(r.no_of_shares ?? r.quantity) ?? NaN),
+      valueCr: (transactionNumber(r.value ?? r.trade_value) ?? NaN) / 1e7,
       date: r.date_of_allotment ?? r.date ?? '',
       exchange: 'NSE',
     }));
@@ -5461,12 +5459,13 @@ app.get('/api/market/insider-trading', async (_req, res) => {
           name: r.acquirerDisposerName ?? r.name ?? r.personName ?? '—',
           category: r.regulation ?? r.category ?? r.personCategory ?? '—',
           buySell: (r.acqMode ?? r.buySell ?? r.transactionType ?? '').toString().toUpperCase(),
-          qty: Number(r.secVal ?? r.secAcq ?? r.quantity ?? 0),
-          valueCr: Number(r.secValBeforeTransValue ?? r.value ?? r.tradeValue ?? 0) / 1e7,
+          qty: (transactionNumber(r.secAcq ?? r.quantity) ?? NaN),
+          valueCr: (transactionNumber(r.value ?? r.tradeValue) ?? NaN) / 1e7,
           date: r.date ?? r.dateOfAllotment ?? r.intimDt ?? r.date_of_transaction ?? '',
           exchange: 'NSE',
-        }));
-        const result = { trades, success: trades.length > 0, source: 'nse' };
+        })).filter(validInsider);
+        if(!trades.length)continue;
+        const result = { trades, success: true, source: 'nse' };
         if (result.success) cacheSet('market-insider-trading', result);
         return res.json(result);
       } catch (e: any) {
@@ -5499,33 +5498,6 @@ app.get('/api/market/insider-trading', async (_req, res) => {
     }
   } catch (e: any) {
     console.warn('[insider/screener-step] failed:', e.message);
-  }
-
-  // Step 3: Google News RSS — parse recent insider-trading headlines as a last resort.
-  // This doesn't give structured trade data but keeps the panel alive with real news.
-  try {
-    const gnUrl = `https://news.google.com/rss/search?q=${encodeURIComponent('insider trading SEBI India NSE BSE when:7d')}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const articles = await fetchRSSWithImages(gnUrl, 'Google News');
-    if (articles.length > 0) {
-      // Return articles shaped as "trade" objects with a news flag so the client can render them differently
-      const trades = articles.slice(0, 20).map(a => ({
-        symbol: '',
-        name: a.title,
-        category: a.source ?? 'News',
-        buySell: '',
-        qty: 0,
-        valueCr: 0,
-        date: a.time ?? '',
-        url: a.url ?? '',
-        isNews: true,
-        exchange: 'NEWS',
-      }));
-      const result = { trades, success: true, source: 'news-fallback' };
-      cacheSet('market-insider-trading', result);
-      return res.json(result);
-    }
-  } catch (_newsErr) {
-    // all sources exhausted
   }
 
   const failureResult = { trades: [] as never[], success: false as const, source: 'none' };
