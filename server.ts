@@ -1,3 +1,4 @@
+import { pipeChatStream } from './src/utils/chatStream';
 import { validateChatBody, ChatAdmission } from './src/utils/chatGuard';
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
@@ -5723,22 +5724,21 @@ app.post('/api/chat', async (req, res) => {
         const result = await tryProviderWithAllKeys(provider, keys, messages, { stream, maxTokens, temperature, jsonMode, signal: controller.signal });
 
         if (stream) {
-          // Pipe the upstream SSE stream straight through to the client,
-          // unchanged — VaultGPT.tsx's existing chunk-parsing logic keeps
-          // working exactly as before, it just points at /api/chat now.
           const upstream = (result as { res: Response }).res;
+          if (!upstream.body) throw new Error('Missing provider stream');
+          if (controller.signal.aborted || res.destroyed) { await upstream.body.cancel().catch(()=>{}); return; }
           res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
+          res.setHeader('Cache-Control', 'no-cache, no-transform');
           res.setHeader('X-Provider-Used', provider);
-          const reader = upstream.body!.getReader();
-          const pump = async () => {
-            const { done, value } = await reader.read();
-            if (done) { res.end(); return; }
-            res.write(value);
-            pump();
-          };
-          req.on('close', () => reader.cancel().catch(() => {}));
-          pump();
+          try {
+            await pipeChatStream(upstream.body, res, controller.signal);
+          } catch {
+            if (res.destroyed) return;
+            if (res.headersSent) { res.destroy(); return; }
+            res.removeHeader('Content-Type');
+            res.removeHeader('X-Provider-Used');
+            throw new Error('Provider stream failed before output');
+          }
           return;
         } else {
           const content = (result as { content: string }).content;
@@ -5752,10 +5752,11 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
-    res.status(503).json({ error: 'All LLM providers failed',  });
+    if (!res.destroyed && !res.headersSent) res.status(controller.signal.aborted ? 504 : 503).json({ error: 'AI service unavailable' });
   } catch (err: any) {
     console.error('[chat] unexpected error');
-    res.status(500).json({ error: 'Internal error',  });
+    if (!res.destroyed && !res.headersSent) res.status(500).json({ error: 'Internal error' });
+    else if (!res.destroyed) res.destroy();
   }
 });
 

@@ -179,3 +179,31 @@ const fifth=admission.acquire('client',0);assert.ok(fifth);fifth();fifth();
 assert.equal(admission.acquire('client',0),null);
 assert.ok(admission.acquire('client',60000));
 console.log('Chat guard regression assertions passed');
+
+import { pipeChatStream } from './src/utils/chatStream.ts';
+import { EventEmitter as StreamEmitter } from 'node:events';
+class TestChatResponse extends StreamEmitter {
+  destroyed=false; ended=false; chunks=[]; blocked=false;
+  write(value){this.chunks.push(value);return !this.blocked;}
+  end(){this.ended=true;}
+}
+const chatResponse=new TestChatResponse();
+await pipeChatStream(new ReadableStream({start(c){c.enqueue(new Uint8Array([1]));c.close();}}),chatResponse,new AbortController().signal);
+assert.equal(chatResponse.ended,true);
+assert.equal(chatResponse.chunks.length,1);
+const blockedResponse=new TestChatResponse();blockedResponse.blocked=true;
+const streamAbort=new AbortController();
+const blockedPipe=pipeChatStream(new ReadableStream({start(c){c.enqueue(new Uint8Array([2]));c.enqueue(new Uint8Array([3]));c.close();}}),blockedResponse,streamAbort.signal);
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(blockedResponse.chunks.length,1);
+blockedResponse.blocked=false;blockedResponse.emit('drain');
+await blockedPipe;
+assert.equal(blockedResponse.chunks.length,2);
+const cancelledResponse=new TestChatResponse();cancelledResponse.blocked=true;
+const cancelController=new AbortController();
+const cancelPipe=pipeChatStream(new ReadableStream({start(c){c.enqueue(new Uint8Array([4]));}}),cancelledResponse,cancelController.signal);
+const cancellation=assert.rejects(cancelPipe);
+await new Promise(resolve=>setImmediate(resolve));cancelController.abort();await cancellation;
+assert.equal(cancelledResponse.ended,false);
+await assert.rejects(pipeChatStream(new ReadableStream({start(c){c.error(new Error('provider failure'));}}),new TestChatResponse(),new AbortController().signal));
+console.log('Chat streaming regression assertions passed');
