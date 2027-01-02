@@ -5458,7 +5458,7 @@ app.get('/api/market/insider-trading', async (_req, res) => {
           symbol: r.symbol ?? r.SYMBOL ?? '',
           name: r.acquirerDisposerName ?? r.name ?? r.personName ?? '—',
           category: r.regulation ?? r.category ?? r.personCategory ?? '—',
-          buySell: (r.acqMode ?? r.buySell ?? r.transactionType ?? '').toString().toUpperCase(),
+          buySell: transactionSide(r.buySell ?? r.transactionType),
           qty: (transactionNumber(r.secAcq ?? r.quantity) ?? NaN),
           valueCr: (transactionNumber(r.value ?? r.tradeValue) ?? NaN) / 1e7,
           date: r.date ?? r.dateOfAllotment ?? r.intimDt ?? r.date_of_transaction ?? '',
