@@ -6,6 +6,8 @@ interface Entry {
   value: number;
   pct: number;
   success: boolean;
+  date?: string;
+  timestamp?: number;
 }
 
 // Flag emojis + colors for each market
@@ -45,7 +47,7 @@ function IndexRow({ entry }: { entry: Entry }) {
   const isUp = entry.pct >= 0;
   const meta = INDEX_META[entry.name] || { flag: '🌐', color: '#6B7280' };
   return (
-    <div className="flex items-center justify-between py-2 px-3 rounded-xl hover:bg-white/5 transition-colors group">
+    <div title={entry.date ? `Quote session: ${entry.date}` : "Quote unavailable"} className="flex items-center justify-between py-2 px-3 rounded-xl hover:bg-white/5 transition-colors group">
       <div className="flex items-center gap-2.5">
         <span className="text-base leading-none">{meta.flag}</span>
         <span className="text-[12px] font-bold text-[var(--color-ink-soft)] font-tape uppercase tracking-wide group-hover:text-[var(--color-ink)] transition-colors">
@@ -76,7 +78,7 @@ function CommodityRow({ entry }: { entry: Entry }) {
   const isUp = entry.pct >= 0;
   const meta = COMMODITY_META[entry.name] || { icon: '📦', color: '#6B7280' };
   return (
-    <div className="flex items-center justify-between py-2 px-3 rounded-xl hover:bg-white/5 transition-colors group">
+    <div title={entry.date ? `Quote session: ${entry.date}` : "Quote unavailable"} className="flex items-center justify-between py-2 px-3 rounded-xl hover:bg-white/5 transition-colors group">
       <div className="flex items-center gap-2.5">
         <span className="text-base leading-none">{meta.icon}</span>
         <span className="text-[12px] font-bold text-[var(--color-ink-soft)] font-tape uppercase tracking-wide group-hover:text-[var(--color-ink)] transition-colors">
@@ -169,18 +171,19 @@ export default function GlobalMarketsPanel() {
       const data = await r.json();
 
       setIndices((data.indices || []).map((x: any) => ({
-        name: x.name, value: x.value ?? 0, pct: x.pct ?? 0, success: x.success ?? false,
+        name: x.name, value: x.value, pct: x.pct, date: x.date, timestamp: x.timestamp, success: x.success === true && Number.isFinite(x.value) && Number.isFinite(x.pct),
       })));
       setCommodities((data.commodities || []).map((x: any) => ({
-        name: x.name, value: x.value ?? 0, pct: x.pct ?? 0, success: x.success ?? false,
+        name: x.name, value: x.value, pct: x.pct, date: x.date, timestamp: x.timestamp, success: x.success === true && Number.isFinite(x.value) && Number.isFinite(x.pct),
       })));
       setVix(data.vix ? {
-        name: 'INDIA VIX', value: data.vix.value ?? 0, pct: data.vix.pct ?? 0, success: data.vix.success ?? false,
+        name: 'INDIA VIX', value: data.vix.value, pct: data.vix.pct, date: data.vix.date, timestamp: data.vix.timestamp, success: data.vix.success === true && Number.isFinite(data.vix.value) && Number.isFinite(data.vix.pct),
       } : null);
 
-      const anyOk = (data.indices || []).some((x: any) => x.success) || (data.vix?.success);
+      const anyOk = (data.indices || []).some((x: any) => x.success) || (data.commodities || []).some((x: any) => x.success) || (data.vix?.success);
       setErrored(!anyOk);
-      if (anyOk) setLastUpdated(new Date());
+      const times = [...(data.indices || []), ...(data.commodities || []), data.vix].filter((x: any) => x?.success && Number.isFinite(x.timestamp)).map((x: any) => x.timestamp);
+      setLastUpdated(times.length ? new Date(Math.max(...times) * 1000) : null);
     } catch {
       setErrored(true);
     } finally {
@@ -194,7 +197,7 @@ export default function GlobalMarketsPanel() {
 
     const startPolling = () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
-      if (isMarketHours()) {
+      {
         intervalRef.current = setInterval(() => {
           if (document.visibilityState !== 'hidden') fetchAll();
         }, POLL_INTERVAL_MS);
@@ -223,7 +226,7 @@ export default function GlobalMarketsPanel() {
   }, [fetchAll, retryKey]);
 
   const fmtTime = (d: Date) =>
-    d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' });
 
   return (
     <div className="bg-[var(--color-paper-raised)] border rule-line rounded-2xl overflow-hidden">
@@ -238,7 +241,7 @@ export default function GlobalMarketsPanel() {
         <div className="flex items-center gap-2">
           {lastUpdated && !loading && (
             <span className="text-[10px] text-[var(--color-ink-soft)] font-tape">
-              {fmtTime(lastUpdated)}
+              Latest quote: {lastUpdated.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })} {fmtTime(lastUpdated)}
             </span>
           )}
           <button
@@ -255,7 +258,7 @@ export default function GlobalMarketsPanel() {
         {loading && (
           <div className="flex items-center gap-2 py-4 justify-center text-[var(--color-ink-soft)]">
             <Loader2 className="w-4 h-4 animate-spin" />
-            <span className="text-xs font-tape">Fetching live data…</span>
+            <span className="text-xs font-tape">Fetching market data…</span>
           </div>
         )}
 

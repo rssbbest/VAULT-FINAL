@@ -6,6 +6,8 @@ interface Entry {
   value: number;
   pct: number;
   success: boolean;
+  date?: string;
+  timestamp?: number;
 }
 
 // Icon + accent color for each tile.
@@ -71,7 +73,7 @@ function Tile({ entry }: { entry: Entry }) {
   const displayName = entry.name === 'NIFTY BANK' ? 'NIFTY BNK' : entry.name;
 
   return (
-    <div className="rounded-2xl border rule-line p-3 bg-[var(--color-paper)] hover:shadow-sm transition-shadow flex flex-col justify-between min-h-[96px]">
+    <div title={entry.date ? `Quote session: ${entry.date}` : "Quote unavailable"} className="rounded-2xl border rule-line p-3 bg-[var(--color-paper)] hover:shadow-sm transition-shadow flex flex-col justify-between min-h-[96px]">
       {/* Header row */}
       <div className="flex items-center gap-1.5 mb-2">
         <span className="text-base leading-none shrink-0">{meta.icon}</span>
@@ -122,12 +124,13 @@ export default function IndianMarketsPanel() {
       const mapped: Entry[] = (data.indices || [])
         .filter((x: any) => x.name !== 'GIFT NIFTY')
         .map((x: any) => ({
-          name: x.name, value: x.value ?? 0, pct: x.pct ?? 0, success: x.success ?? false,
+          name: x.name, value: x.value, pct: x.pct, date: x.date, timestamp: x.timestamp, success: x.success === true && Number.isFinite(x.value) && Number.isFinite(x.pct),
         }));
       setEntries(mapped);
       const anyOk = mapped.some(e => e.success);
       setErrored(!anyOk);
-      if (anyOk) setLastUpdated(new Date());
+      const times = mapped.filter((x: any) => x?.success && Number.isFinite(x.timestamp)).map((x: any) => x.timestamp);
+      setLastUpdated(times.length ? new Date(Math.max(...times) * 1000) : null);
     } catch {
       setErrored(true);
     } finally {
@@ -140,9 +143,9 @@ export default function IndianMarketsPanel() {
 
     const startPolling = () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
-      if (isMarketHours()) {
+      {
         intervalRef.current = setInterval(() => {
-          if (document.visibilityState !== 'hidden') fetchAll();
+          if (document.visibilityState !== 'hidden' && isMarketHours()) fetchAll();
         }, POLL_INTERVAL_MS);
       }
     };
@@ -169,7 +172,7 @@ export default function IndianMarketsPanel() {
   }, [fetchAll, retryKey]);
 
   const fmtTime = (d: Date) =>
-    d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' });
 
   return (
     <div className="bg-[var(--color-paper-raised)] border rule-line rounded-2xl overflow-hidden">
@@ -184,7 +187,7 @@ export default function IndianMarketsPanel() {
         <div className="flex items-center gap-2">
           {lastUpdated && !loading && (
             <span className="text-[10px] text-[var(--color-ink-soft)] font-tape">
-              {fmtTime(lastUpdated)}
+              Latest quote: {lastUpdated.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })} {fmtTime(lastUpdated)}
             </span>
           )}
           <button
@@ -201,7 +204,7 @@ export default function IndianMarketsPanel() {
         {loading && (
           <div className="flex items-center gap-2 py-4 justify-center text-[var(--color-ink-soft)]">
             <Loader2 className="w-4 h-4 animate-spin" />
-            <span className="text-xs font-tape">Fetching live data…</span>
+            <span className="text-xs font-tape">Fetching market data…</span>
           </div>
         )}
 

@@ -7,6 +7,8 @@ interface IndexEntry {
   change?: number;
   pct?: number;
   success: boolean;
+  date?: string;
+  reason?: string;
 }
 
 export default function IndicesTicker() {
@@ -39,21 +41,21 @@ export default function IndicesTicker() {
   return (
     <div className="flex flex-wrap gap-3">
       {indices.map((idx) => (
-        <div key={idx.name} className="flex items-center gap-2 bg-[var(--color-paper)] border rule-line rounded-lg px-3 py-1.5">
+        <div key={idx.name} title={idx.date ? `Quote session: ${idx.date}` : idx.reason} className="flex items-center gap-2 bg-[var(--color-paper)] border rule-line rounded-lg px-3 py-1.5">
           <span className="text-[10px] font-bold text-[var(--color-ink-soft)] font-tape uppercase">{idx.name}</span>
           {idx.success && typeof idx.value === 'number' ? (
             <>
-              <span className="text-xs font-black text-[var(--color-ink)] font-tape">{idx.value.toLocaleString('en-IN')}</span>
+              <span className="text-xs font-black text-[var(--color-ink)] font-tape">{idx.value.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
               <span
                 className="text-[10px] font-bold font-tape flex items-center gap-0.5"
                 style={{ color: (idx.pct ?? 0) >= 0 ? 'var(--color-ledger-green)' : 'var(--color-brick)' }}
               >
                 {(idx.pct ?? 0) >= 0 ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
-                {(idx.pct ?? 0) >= 0 ? '+' : ''}{idx.pct}%
+                {(idx.pct ?? 0) >= 0 ? '+' : ''}{typeof idx.pct === 'number' ? idx.pct.toFixed(2) : '—'}%
               </span>
             </>
           ) : (
-            <span className="text-[10px] text-[var(--color-ink-soft)] font-tape">—</span>
+            <span title={idx.reason} className="text-[10px] text-[var(--color-ink-soft)] font-tape">Unavailable</span>
           )}
         </div>
       ))}
