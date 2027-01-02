@@ -1,3 +1,4 @@
+import { validateContact, ContactAdmission } from './src/utils/contactGuard';
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
@@ -387,6 +388,9 @@ if (emailConfig.user && emailConfig.pass) {
     service: emailConfig.service,
     disableFileAccess: true,
     disableUrlAccess: true,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
     auth: { user: emailConfig.user, pass: emailConfig.pass },
   });
 } else {
@@ -2378,18 +2382,18 @@ app.get('/api/global-markets', async (_req, res) => {
 //    confirmation email to the sender. Requires EMAIL_USER/EMAIL_PASS to be
 //    set in .env; otherwise returns a 503 so the frontend can fall back.
 // ---------------------------------------------------------------------------
+const contactAdmission=new ContactAdmission();
 app.post('/api/contact', async (req, res) => {
-  const { name, email, message } = req.body || {};
-
-  if (!name?.trim() || !email?.trim() || !message?.trim()) {
-    return res.status(400).json({ error: 'Name, email, and message are all required.' });
-  }
-
+  const parsed=validateContact(req.body);
+  if(!parsed)return res.status(400).json({error:'Invalid contact submission'});
+  const {name,email,message}=parsed;
   if (!transporter) {
     console.error('Contact form submitted but email service is not configured.');
     return res.status(503).json({ error: 'Email service is currently unavailable. Please try again later.' });
   }
 
+  const release=contactAdmission.acquire(req.ip || req.socket.remoteAddress || 'unknown');
+  if(!release){res.setHeader('Retry-After','3600');return res.status(429).json({error:'Contact capacity exceeded'});}
   try {
     await transporter.sendMail({
       from: emailConfig.user,
@@ -2406,25 +2410,11 @@ app.post('/api/contact', async (req, res) => {
       text: `New Contact Form Submission\n\nName: ${name}\nEmail: ${email}\nMessage: ${message}`,
     });
 
-    await transporter.sendMail({
-      from: emailConfig.user,
-      to: email,
-      subject: 'We received your message — Vault',
-      html: `
-        <h2>Thank you for reaching out!</h2>
-        <p>Hi ${escapeHtml(name)},</p>
-        <p>We've received your message and will get back to you within 24 hours.</p>
-        <p>If you have any urgent questions, feel free to reply to this email.</p>
-        <p>Best regards,<br>The Vault Team</p>
-      `,
-      text: `Thank you for reaching out!\n\nHi ${name},\n\nWe've received your message and will get back to you within 24 hours.\n\nBest regards,\nThe Vault Team`,
-    });
-
     res.json({ success: true, message: 'Message sent successfully' });
   } catch (error: any) {
-    console.error('Contact form error:', error.message);
+    console.error('Contact delivery failed');
     res.status(500).json({ error: 'Failed to send message. Please try again later.' });
-  }
+  } finally { release(); }
 });
 
 
