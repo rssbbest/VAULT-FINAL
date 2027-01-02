@@ -92,6 +92,13 @@ try {
   await import('./build/server.cjs');
   const get = path => request('http://127.0.0.1:4142/api/'+path,{signal:AbortSignal.timeout(35000)});
   assert.deepEqual(await (await get('health')).json(),{ok:true,release:'1234567890ab'});
+  for(const route of ['news/flush-cache','market/warm']){
+    for(const method of ['GET','POST']){
+      const denied=await request('http://127.0.0.1:4142/api/'+route,{method,signal:AbortSignal.timeout(5000)});
+      assert.equal(denied.status,404);
+      assert.deepEqual(await denied.json(),{error:'Unknown endpoint'});
+    }
+  }
   const news = await (await get('news/top')).json();
   assert.equal(news.news.length,1);
   assert.equal(news.news[0].title,'Nifty shares rise TCS TEST19');
