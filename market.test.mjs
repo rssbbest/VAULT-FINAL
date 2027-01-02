@@ -165,3 +165,16 @@ tiny.set('a','x'.repeat(100));assert.equal(tiny.get('a'),undefined);assert.equal
 const sizeBound=new BoundedCache(10,20,20);sizeBound.set('x','x'.repeat(10));sizeBound.set('y','y'.repeat(10));assert.equal(sizeBound.size,1);assert.ok(sizeBound.serializedBytes<=20);sizeBound.delete('y');assert.equal(sizeBound.serializedBytes,0);
 assert.equal(providerQueueHasRoom('high',399,100),true);assert.equal(providerQueueHasRoom('high',400,0),false);assert.equal(providerQueueHasRoom('low',400,99),true);assert.equal(providerQueueHasRoom('low',0,100),false);
 console.log('Backend resource-limit assertions passed');
+
+import {transactionNumber,transactionSide,transactionDate,validDeal,validInsider} from './src/utils/transactionValidation.ts';
+assert.equal(transactionNumber('1,00,000'),100000);
+for(const v of [null,'','12abc','1,2',Infinity,-1,true])assert.equal(transactionNumber(v),null);
+assert.equal(transactionSide('Purchase'),'BUY');
+assert.equal(transactionSide('Gift'),null);
+assert.equal(transactionDate('31-Feb-2026'),null);
+const deal={symbol:'M&M',date:'2026-01-01',buySell:'BUY',qty:100,price:20.5};
+assert.equal(validDeal(deal),true);
+for(const invalid of [{qty:0},{qty:1.5},{price:null},{price:NaN},{buySell:'unknown'},{date:'bad'}])assert.equal(validDeal({...deal,...invalid}),false);
+assert.equal(validInsider({...deal,valueCr:0}),true);
+assert.equal(validInsider({...deal,valueCr:null}),false);
+console.log('Transaction validation assertions passed');
