@@ -1,3 +1,4 @@
+import { validateChatBody, ChatAdmission } from './src/utils/chatGuard';
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
@@ -5628,7 +5629,7 @@ async function callProvider(
   provider: ChatProvider,
   apiKey: string,
   messages: ChatMessage[],
-  opts: { stream: boolean; maxTokens: number; temperature: number; jsonMode?: boolean }
+  opts: { stream: boolean; maxTokens: number; temperature: number; jsonMode?: boolean; signal: AbortSignal }
 ): Promise<{ res: Response } | { content: string }> {
   let url: string;
   let body: Record<string, any>;
@@ -5657,11 +5658,11 @@ async function callProvider(
     body = { model: 'meta-llama/llama-3.1-8b-instruct:free', max_tokens: opts.maxTokens, temperature: opts.temperature, stream: opts.stream, messages };
   }
 
-  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: opts.signal });
 
   if (!res.ok) {
-    const e = await res.json().catch(() => ({}));
-    throw new Error((e as any)?.error?.message || `${provider} HTTP ${res.status}`);
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Provider HTTP ${res.status}`);
   }
 
   if (opts.stream) return { res };
@@ -5676,11 +5677,11 @@ async function tryProviderWithAllKeys(
   provider: ChatProvider,
   keys: string[],
   messages: ChatMessage[],
-  opts: { stream: boolean; maxTokens: number; temperature: number; jsonMode?: boolean }
+  opts: { stream: boolean; maxTokens: number; temperature: number; jsonMode?: boolean; signal: AbortSignal }
 ): Promise<{ res: Response } | { content: string }> {
   if (keys.length === 0) throw new Error(`${provider}: no key configured`);
   let lastErr: Error = new Error(`${provider}: all keys exhausted`);
-  for (let attempt = 0; attempt < keys.length; attempt++) {
+  for (let attempt = 0; attempt < Math.min(keys.length, 2) && !opts.signal.aborted; attempt++) {
     const key = nextKey(keys, provider);
     if (!key) break;
     try {
@@ -5688,19 +5689,24 @@ async function tryProviderWithAllKeys(
     } catch (err: any) {
       lastErr = err;
       if (!isRetryableError(err.message || '')) throw err; // non-retryable (e.g. bad request) — stop immediately
-      console.warn(`[chat] ${provider} key #${attempt + 1} failed (${err.message}), trying next key if any`);
+      console.warn(`[chat] ${provider} key #${attempt + 1} failed , trying next key if any`);
     }
   }
   throw lastErr;
 }
 
+const chatAdmission = new ChatAdmission();
 app.post('/api/chat', async (req, res) => {
   try {
-    const { messages, stream = false, maxTokens = 800, temperature = 0.45, jsonMode = false } = req.body || {};
-    if (!Array.isArray(messages) || messages.length === 0) {
-      return res.status(400).json({ error: 'messages array is required' });
-    }
-
+    const parsed = validateChatBody(req.body);
+    if (!parsed) return res.status(400).json({error:'Invalid chat request'});
+    const {messages,stream,maxTokens,temperature,jsonMode}=parsed;
+    const release=chatAdmission.acquire(req.ip || req.socket.remoteAddress || 'unknown');
+    if(!release){res.setHeader('Retry-After','60');return res.status(429).json({error:'Chat capacity exceeded'});}
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),45000);
+    const cleanup=()=>{clearTimeout(timer);controller.abort();release();};
+    res.once('finish',cleanup);res.once('close',cleanup);
     const cascade: Array<{ provider: ChatProvider; keys: string[] }> = [
       { provider: 'groq', keys: GROQ_KEYS },
       { provider: 'groq-fallback', keys: GROQ_KEYS },
@@ -5711,9 +5717,10 @@ app.post('/api/chat', async (req, res) => {
 
     let lastErr: Error = new Error('No LLM provider configured');
     for (const { provider, keys } of cascade) {
+      if (controller.signal.aborted) break;
       if (keys.length === 0) continue; // skip providers with no key configured at all
       try {
-        const result = await tryProviderWithAllKeys(provider, keys, messages, { stream, maxTokens, temperature, jsonMode });
+        const result = await tryProviderWithAllKeys(provider, keys, messages, { stream, maxTokens, temperature, jsonMode, signal: controller.signal });
 
         if (stream) {
           // Pipe the upstream SSE stream straight through to the client,
@@ -5740,15 +5747,15 @@ app.post('/api/chat', async (req, res) => {
         }
       } catch (err: any) {
         lastErr = err;
-        console.warn(`[chat] provider ${provider} exhausted: ${err.message}`);
+        console.warn(`[chat] provider ${provider} exhausted`);
         // fall through to next provider in the cascade
       }
     }
 
-    res.status(503).json({ error: 'All LLM providers failed', detail: lastErr.message });
+    res.status(503).json({ error: 'All LLM providers failed',  });
   } catch (err: any) {
-    console.error('[chat] unexpected error:', err);
-    res.status(500).json({ error: 'Internal error', detail: err.message });
+    console.error('[chat] unexpected error');
+    res.status(500).json({ error: 'Internal error',  });
   }
 });
 
