@@ -2196,7 +2196,8 @@ async function fetchValidatedIndex(name: string, ticker: string) {
     const meta = chart?.meta;
     if (!meta || meta.symbol !== decodeURIComponent(ticker) || !validQuoteEpoch(meta.regularMarketTime)) throw new Error('invalid instrument or timestamp');
     const value = quotePositive(meta.regularMarketPrice);
-    if (value === null || typeof meta.exchangeTimezoneName !== 'string') throw new Error('invalid price or timezone');
+    const expectedCurrency: Record<string, string> = { 'NIKKEI 225': 'JPY', 'HANG SENG': 'HKD', 'DAX': 'EUR', 'FTSE 100': 'GBP', 'NIFTY 50': 'INR', 'SENSEX': 'INR', 'NIFTY BANK': 'INR', 'USD/INR': 'INR', 'INDIA VIX': 'INR' };
+    if (value === null || meta.currency !== (expectedCurrency[name] ?? 'USD') || typeof meta.exchangeTimezoneName !== 'string') throw new Error('invalid price, currency or timezone');
     const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: meta.exchangeTimezoneName, year: 'numeric', month: '2-digit', day: '2-digit' });
     const session = (epoch: number) => {
       const parts = formatter.formatToParts(new Date(epoch * 1000));
