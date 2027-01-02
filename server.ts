@@ -2182,195 +2182,81 @@ app.get('/api/stocks/results', async (req, res) => {
 // ---------------------------------------------------------------------------
 // 5. Index ticker (NIFTY 50, SENSEX, NIFTY BANK, USD/INR)
 // ---------------------------------------------------------------------------
-app.get('/api/indices', async (_req, res) => {
-  // Ordered list so the UI always renders tiles in this exact sequence.
-  // Yahoo Finance tickers: %5E = ^ (URL-encoded caret for index symbols).
-  //
-  // GIFT NIFTY — CORRECTED 2026: the previous ticker here was 'NIFTY50.NS',
-  // which is NOT the Nifty 50 index at all — on Yahoo Finance that symbol
-  // resolves to an unrelated equity trading around 8,000-8,100 (quoted in
-  // USD), which is exactly the "getting 8k instead of 24k" bug. Real GIFT
-  // Nifty futures (NSE IX / IFSC, GIFT City) have NO free public data feed —
-  // every major site (MNCL, EquityPandit, Groww, etc.) that shows a "GIFT
-  // Nifty" number on a free page is actually displaying Nifty 50 spot
-  // (^NSEI) as the proxy, because the real futures price requires a paid
-  // exchange-data subscription (NSE IX/Kite Connect add-on). ^NSEI tracks
-  // GIFT Nifty within ~0.1-0.3% during market hours, so it's the same
-  // correct-order-of-magnitude proxy every competitor uses. Reusing the
-  // already-fetched NIFTY 50 ticker here also means GIFT NIFTY can never
-  // fall further out of sync with the NIFTY 50 tile than real GIFT Nifty
-  // does anyway.
-  //
-  // NIFTY MIDCAP 100 was removed from this list per product decision — it was
-  // a recurring source of fallback/format failures and isn't core to the tile
-  // strip. (Yahoo ticker NIFTY_MIDCAP_100.NS still works if ever re-added —
-  // ^CNXMDCP does NOT exist on Yahoo and returns a 404.)
-  const indexTickers: [string, string][] = [
-    ['NIFTY 50',         '%5ENSEI'],
-    ['SENSEX',           '%5EBSESN'],
-    ['NIFTY BANK',       '%5ENSEBANK'],
-    ['USD/INR',          'INR%3DX'],
-    ['GIFT NIFTY',       '%5ENSEI'],
-  ];
-
-  // Short cache — only dedupe rapid repeat calls, never skip live refreshes.
-  const INDICES_TTL = 15 * 1000;
-  const cachedIndices = cacheGet<any[]>('indices', INDICES_TTL);
-  if (cachedIndices) return res.json({ indices: cachedIndices });
-
-  // Fetch all tickers in parallel but preserve insertion order in results.
-  const settled = await Promise.allSettled(
-    indexTickers.map(async ([name, ticker]) => {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=5d`;
-      const response = await fetch(url, { headers: BROWSER_HEADERS });
-      if (!response.ok) throw new Error(`status ${response.status}`);
-      const data: any = await response.json();
-      const meta = data.chart?.result?.[0]?.meta;
-      if (!meta || typeof meta.regularMarketPrice !== 'number') throw new Error('no price');
-
-      const value = meta.regularMarketPrice;
-
-      // Derive prevClose from the ACTUAL historical daily-close series via
-      // resolveLivePriceAndPrevClose (same date-aware fix used in
-      // fetchOneYahooSymbol/global-markets — see the "CORRECTED AGAIN"
-      // comment above that function). Yahoo's meta.*PreviousClose fields are
-      // unreliable right after a holiday, and the OLD lastTwoValidCloses
-      // helper this used to call assumed the close series always ends with
-      // today's in-progress bar — wrong whenever today hasn't printed yet,
-      // which silently shifted every index % one session further stale.
-      const timestamps: number[] = safeArray(data.chart?.result?.[0]?.timestamp);
-      const closeSeries: number[] = safeArray(
-        data.chart?.result?.[0]?.indicators?.quote?.[0]?.close
-      );
-      const resolved = resolveLivePriceAndPrevClose(timestamps, closeSeries, value, meta.regularMarketTime);
-      const derivedPrevClose = resolved ? resolved.prev : null;
-      const prevClose = derivedPrevClose
-        ?? meta.chartPreviousClose
-        ?? meta.regularMarketPreviousClose
-        ?? meta.previousClose
-        ?? value;
-
-      const change = Number((value - prevClose).toFixed(2));
-      const pct = prevClose ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
-
-      return { name, value: Number(value.toFixed(2)), change, pct, success: true };
-    })
-  );
-
-  // Rebuild in insertion order so the front-end tile order is deterministic.
-  const results: any[] = indexTickers.map(([name], i) => {
-    const outcome = settled[i];
-    if (outcome.status === 'fulfilled') return outcome.value;
-    return { name, success: false };
-  });
-
-  // Only cache if at least one index came back — never cache a fully-failed
-  // batch so the next request gets a real retry.
-  if (results.some(r => r.success)) cacheSet('indices', results);
-  res.json({ indices: results });
-});
-
-// ---------------------------------------------------------------------------
-// 5b. Global indices & commodities — for the Market News sidebar.
-//     Nasdaq, S&P 500, Nikkei 225, KOSPI + Gold, Silver, Crude Oil.
-//     Same Yahoo Finance chart endpoint, just non-Indian tickers/futures.
-// ---------------------------------------------------------------------------
-app.get('/api/global-markets', async (_req, res) => {
-  // Cache for 45 seconds — was 3 minutes, which let displayed gold/silver
-  // prices visibly drift from the live COMEX/futures feed during fast moves.
-  // Yahoo's chart endpoint updates roughly this often anyway, so shortening
-  // the cache further wouldn't gain real freshness, just more upstream load.
-  const CACHE_TTL = 45 * 1000;
-  const cached = cacheGet<{ indices: any[]; commodities: any[] }>('global-markets', CACHE_TTL);
-  if (cached) return res.json(cached);
-
-  // Yahoo Finance tickers for global indices and commodities (no API key needed)
-  const indexSymbols: Record<string, string> = {
-    'S&P 500':    '%5EGSPC',
-    'NASDAQ':     '%5EIXIC',
-    'DOW JONES':  '%5EDJI',
-    'NIKKEI 225': '%5EN225',
-    'HANG SENG':  '%5EHSI',
-    'DAX':        '%5EGDAXI',
-    'FTSE 100':   '%5EFTSE',
-  };
-  const commoditySymbols: Record<string, string> = {
-    'GOLD':        'GC%3DF',
-    'SILVER':      'SI%3DF',
-    'CRUDE OIL':   'CL%3DF',
-    'NATURAL GAS': 'NG%3DF',
-  };
-
-  async function fetchYahooQuote(name: string, ticker: string, delayMs = 0) {
-    if (delayMs > 0) await delay(delayMs);
-    try {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=2d`;
-      const response = await fetch(url, { headers: BROWSER_HEADERS });
-      if (!response.ok) throw new Error(`Yahoo status ${response.status}`);
-      const data: any = await response.json();
-      const meta = data.chart?.result?.[0]?.meta;
-      if (!meta || typeof meta.regularMarketPrice !== 'number') throw new Error('no price');
-      const value = meta.regularMarketPrice;
-      const prevClose = meta.chartPreviousClose ?? meta.previousClose ?? value;
-      const pct = prevClose !== 0 ? ((value - prevClose) / prevClose) * 100 : 0;
-      return { name, value: Number(value.toFixed(2)), pct: Number(pct.toFixed(2)), success: true };
-    } catch (e: any) {
-      console.error(`[global-markets] Yahoo fetch failed for ${name} (${ticker}):`, e.message);
-      return { name, value: 0, pct: 0, success: false };
-    }
-  }
-
-  // India VIX from NSE directly
-  async function fetchIndiaVix() {
-    try {
-      const r = await fetch('https://www.nseindia.com/api/allIndices', {
-        headers: { ...BROWSER_HEADERS, 'Referer': 'https://www.nseindia.com/' },
-        signal: AbortSignal.timeout(8000),
+// Use dated historical closes, never the current price as a missing baseline.
+async function fetchValidatedIndex(name: string, ticker: string) {
+  try {
+    const data: any = await scheduleExternalApiCall(async () => {
+      const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=5d`, {
+        headers: BROWSER_HEADERS, signal: AbortSignal.timeout(8000),
       });
-      if (!r.ok) throw new Error(`NSE status ${r.status}`);
-      const data: any = await r.json();
-      const vix = (data.data || []).find((x: any) => x.index === 'INDIA VIX');
-      if (!vix) throw new Error('VIX not in response');
-      return {
-        name: 'INDIA VIX',
-        value: Number(Number(vix.last).toFixed(2)),
-        pct: Number(Number(vix.percentChange).toFixed(2)),
-        success: true,
-      };
-    } catch (e: any) {
-      console.error('[global-markets] India VIX failed:', e.message);
-      // Fallback: try Yahoo Finance VIX India
-      try {
-        const r2 = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/%5EINDIAVIX?interval=1d&range=2d', { headers: BROWSER_HEADERS });
-        const d: any = await r2.json();
-        const meta = d.chart?.result?.[0]?.meta;
-        if (!meta || typeof meta.regularMarketPrice !== 'number') throw new Error('no price');
-        const value = meta.regularMarketPrice;
-        const prevClose = meta.chartPreviousClose ?? meta.previousClose ?? value;
-        const pct = prevClose !== 0 ? ((value - prevClose) / prevClose) * 100 : 0;
-        return { name: 'INDIA VIX', value: Number(value.toFixed(2)), pct: Number(pct.toFixed(2)), success: true };
-      } catch {
-        return { name: 'INDIA VIX', value: 0, pct: 0, success: false };
+      if (!response.ok) throw new Error(`Yahoo status ${response.status}`);
+      return response.json();
+    });
+    const chart = data.chart?.result?.[0];
+    const meta = chart?.meta;
+    if (!meta || meta.symbol !== decodeURIComponent(ticker) || !validQuoteEpoch(meta.regularMarketTime)) throw new Error('invalid instrument or timestamp');
+    const value = quotePositive(meta.regularMarketPrice);
+    if (value === null || typeof meta.exchangeTimezoneName !== 'string') throw new Error('invalid price or timezone');
+    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: meta.exchangeTimezoneName, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const session = (epoch: number) => {
+      const parts = formatter.formatToParts(new Date(epoch * 1000));
+      return ['year','month','day'].map(type => parts.find(p => p.type === type)?.value).join('-');
+    };
+    const date = session(meta.regularMarketTime);
+    const timestamps = safeArray(chart.timestamp);
+    const closes = safeArray(chart.indicators?.quote?.[0]?.close);
+    let previous: number | null = null;
+    let previousTime = 0;
+    for (let i = 0; i < timestamps.length; i++) {
+      const t = timestamps[i];
+      const close = quotePositive(closes[i]);
+      if (validQuoteEpoch(t) && t > previousTime && session(t) < date && close !== null) {
+        previous = close;
+        previousTime = t;
       }
     }
+    if (previous === null) throw new Error('missing dated prior close');
+    return { name, value, change: value - previous, pct: (value - previous) / previous * 100, success: true, date, timestamp: meta.regularMarketTime, currency: meta.currency, source: 'Yahoo Finance' };
+  } catch {
+    return { name, success: false };
   }
+}
 
-  const allEntries = [
-    ...Object.entries(indexSymbols).map(([name, sym], i) => ({ name, sym, delayMs: i * 150 })),
-    ...Object.entries(commoditySymbols).map(([name, sym], i) => ({ name, sym, delayMs: (Object.keys(indexSymbols).length + i) * 150 })),
-  ];
+let indicesPending: Promise<any[]> | null = null;
+app.get('/api/indices', async (_req, res) => {
+  const cached = cacheGet<any[]>('indices', 15000);
+  if (cached) return res.json({ indices: cached });
+  if (!indicesPending) {
+    indicesPending = (async () => {
+      const tickers = [['NIFTY 50','%5ENSEI'], ['SENSEX','%5EBSESN'], ['NIFTY BANK','%5ENSEBANK'], ['USD/INR','INR%3DX']];
+      const results: any[] = await Promise.all(tickers.map(([name,ticker]) => fetchValidatedIndex(name,ticker)));
+      results.push({ name: 'GIFT NIFTY', success: false, reason: 'Actual futures feed unavailable' });
+      if (results.some(r => r.success)) cacheSet('indices', results);
+      return results;
+    })().finally(() => { indicesPending = null; });
+  }
+  res.json({ indices: await indicesPending });
+});
 
-  const [allResults, vixResult] = await Promise.all([
-    Promise.all(allEntries.map(({ name, sym, delayMs }) => fetchYahooQuote(name, sym, delayMs))),
-    fetchIndiaVix(),
-  ]);
-
-  const indices = allResults.slice(0, Object.keys(indexSymbols).length);
-  const commodities = allResults.slice(Object.keys(indexSymbols).length);
-  const result = { indices, commodities, vix: vixResult };
-
-  if (allResults.some(r => r.success) || vixResult.success) cacheSet('global-markets', result);
-  res.json(result);
+let globalMarketsPending: Promise<any> | null = null;
+app.get('/api/global-markets', async (_req, res) => {
+  const cached = cacheGet<any>('global-markets', 45000);
+  if (cached) return res.json(cached);
+  if (!globalMarketsPending) {
+    globalMarketsPending = (async () => {
+      const indexSymbols = [['S&P 500','%5EGSPC'], ['NASDAQ','%5EIXIC'], ['DOW JONES','%5EDJI'], ['NIKKEI 225','%5EN225'], ['HANG SENG','%5EHSI'], ['DAX','%5EGDAXI'], ['FTSE 100','%5EFTSE']];
+      const commoditySymbols = [['GOLD','GC%3DF'], ['SILVER','SI%3DF'], ['CRUDE OIL','CL%3DF'], ['NATURAL GAS','NG%3DF']];
+      const [indices, commodities, vix] = await Promise.all([
+        Promise.all(indexSymbols.map(([name,ticker]) => fetchValidatedIndex(name,ticker))),
+        Promise.all(commoditySymbols.map(([name,ticker]) => fetchValidatedIndex(name,ticker))),
+        fetchValidatedIndex('INDIA VIX','%5EINDIAVIX'),
+      ]);
+      const result = { indices, commodities, vix };
+      if ([...indices,...commodities,vix].some(r => r.success)) cacheSet('global-markets', result);
+      return result;
+    })().finally(() => { globalMarketsPending = null; });
+  }
+  res.json(await globalMarketsPending);
 });
 
 // ---------------------------------------------------------------------------
