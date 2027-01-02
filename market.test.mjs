@@ -165,3 +165,17 @@ tiny.set('a','x'.repeat(100));assert.equal(tiny.get('a'),undefined);assert.equal
 const sizeBound=new BoundedCache(10,20,20);sizeBound.set('x','x'.repeat(10));sizeBound.set('y','y'.repeat(10));assert.equal(sizeBound.size,1);assert.ok(sizeBound.serializedBytes<=20);sizeBound.delete('y');assert.equal(sizeBound.serializedBytes,0);
 assert.equal(providerQueueHasRoom('high',399,100),true);assert.equal(providerQueueHasRoom('high',400,0),false);assert.equal(providerQueueHasRoom('low',400,99),true);assert.equal(providerQueueHasRoom('low',0,100),false);
 console.log('Backend resource-limit assertions passed');
+
+import { validateChatBody, ChatAdmission } from './src/utils/chatGuard.ts';
+const chatBody={messages:[{role:'user',content:'Explain P/E'}]};
+assert.equal(validateChatBody(chatBody).maxTokens,800);
+for(const invalid of [{...chatBody,maxTokens:99999},{...chatBody,stream:'true'},{...chatBody,temperature:NaN},{messages:[{role:'tool',content:'x'}]},{messages:[{role:'user',content:' '.repeat(25000)}]}]) assert.equal(validateChatBody(invalid),null);
+const admission=new ChatAdmission();
+const leases=Array.from({length:4},()=>admission.acquire('client',0));
+assert.ok(leases.every(Boolean));
+assert.equal(admission.acquire('other',0),null);
+leases.forEach(release=>release());
+const fifth=admission.acquire('client',0);assert.ok(fifth);fifth();fifth();
+assert.equal(admission.acquire('client',0),null);
+assert.ok(admission.acquire('client',60000));
+console.log('Chat guard regression assertions passed');
