@@ -165,3 +165,20 @@ tiny.set('a','x'.repeat(100));assert.equal(tiny.get('a'),undefined);assert.equal
 const sizeBound=new BoundedCache(10,20,20);sizeBound.set('x','x'.repeat(10));sizeBound.set('y','y'.repeat(10));assert.equal(sizeBound.size,1);assert.ok(sizeBound.serializedBytes<=20);sizeBound.delete('y');assert.equal(sizeBound.serializedBytes,0);
 assert.equal(providerQueueHasRoom('high',399,100),true);assert.equal(providerQueueHasRoom('high',400,0),false);assert.equal(providerQueueHasRoom('low',400,99),true);assert.equal(providerQueueHasRoom('low',0,100),false);
 console.log('Backend resource-limit assertions passed');
+
+import { normalizeNseSectors, normalizeYahooSector } from './src/utils/sectorQuotes.ts';
+const sectorNow=Date.parse('2027-01-01T11:00:00Z');
+const sectorAllow=new Set(['NIFTY IT','NIFTY BANK']);
+const sectorData={timestamp:'01-Jan-2027 15:30:00',data:[{index:'NIFTY IT',last:110,previousClose:100,percentChange:10,advances:0,declines:10},{index:'NIFTY BANK',last:100,percentChange:0}]};
+assert.equal(normalizeNseSectors(sectorData,sectorAllow,sectorNow).length,1);
+assert.equal(normalizeNseSectors(sectorData,sectorAllow,sectorNow)[0].pct,10);
+assert.equal(normalizeNseSectors(sectorData,sectorAllow,sectorNow)[0].advances,0);
+assert.deepEqual(normalizeNseSectors({...sectorData,timestamp:null},sectorAllow,sectorNow),[]);
+const sectorEpoch=Date.parse('2027-01-01T10:00:00Z')/1000;
+const sectorChart={meta:{symbol:'^CNXIT',currency:'INR',exchangeTimezoneName:'Asia/Kolkata',regularMarketTime:sectorEpoch,regularMarketPrice:110},timestamp:[sectorEpoch-86400,sectorEpoch],indicators:{quote:[{close:[100,110]}]}};
+const sectorWrap=c=>({chart:{result:[c]}});
+assert.equal(normalizeYahooSector('IT','^CNXIT',sectorWrap(sectorChart),sectorNow).pct,10);
+assert.equal(normalizeYahooSector('IT','^OTHER',sectorWrap(sectorChart),sectorNow),null);
+assert.equal(normalizeYahooSector('IT','^CNXIT',sectorWrap({...sectorChart,meta:{...sectorChart.meta,currency:'USD'}}),sectorNow),null);
+assert.equal(normalizeYahooSector('IT','^CNXIT',sectorWrap({...sectorChart,timestamp:[sectorEpoch],indicators:{quote:[{close:[110]}]}}),sectorNow),null);
+console.log('Sector quote regression assertions passed');

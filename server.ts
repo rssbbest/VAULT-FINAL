@@ -1,3 +1,4 @@
+import { normalizeNseSectors, normalizeYahooSector } from './src/utils/sectorQuotes';
 import { validateAuthorizedSnapshot, latestSession, sourceTimestamp, istSession, type MarketMode } from './src/utils/marketSnapshot';
 import { normalizeScanRows, nearExtremes } from './src/utils/marketScan';
 import { startDate } from './src/utils/window';
@@ -4621,21 +4622,11 @@ app.get('/api/market/fii-dii', async (_req, res) => {
 // Sector / Index Heatmap data
 // On trading days: NSE allIndices (real-time sector breakdown).
 // On holidays/weekends: Yahoo Finance sector index tickers (previous close).
+let sectorPending: Promise<any> | null = null;
 app.get('/api/market/sectors', async (_req, res) => {
-  const TTL = 5 * 60 * 1000;
-  const stale = cacheGetStale<any>('market-sectors', TTL, async () => {
-    await fetch(`http://localhost:${PORT}/api/market/sectors`).catch(() => {});
-  });
-  if (stale) return res.json(stale);
-  const cached = cacheGetWithDateBust<any>('market-sectors', TTL);
+  const cached = cacheGetWithDateBust<any>('market-sectors', 5 * 60 * 1000);
   if (cached) return res.json(cached);
-  try {
-    const data: any = await fetchNsePath('/api/allIndices');
-    const all: any[] = data?.data || [];
-    if (all.length === 0) throw new Error('empty NSE response');
-    // Only include the core NIFTY sector/thematic indices — exclude broad market
-    // indices (NIFTY 50, 100, 200, 500, SMALLCAP, MIDCAP, MICROCAP, LARGEMIDCAP)
-    // and esoteric/thematic ones (ALPHA 50, INDIA DIGITAL, CPSE, PSE, INDIA DEFENCE etc.)
+  if (!sectorPending) sectorPending = (async () => {
     const SECTOR_ALLOWLIST = new Set([
       'NIFTY BANK', 'NIFTY IT', 'NIFTY AUTO', 'NIFTY PHARMA', 'NIFTY FMCG',
       'NIFTY METAL', 'NIFTY REALTY', 'NIFTY ENERGY', 'NIFTY INFRA',
@@ -4643,25 +4634,16 @@ app.get('/api/market/sectors', async (_req, res) => {
       'NIFTY CONSUMER DURABLES', 'NIFTY OIL & GAS', 'NIFTY HEALTHCARE INDEX',
       'NIFTY COMMODITIES', 'NIFTY MNC', 'NIFTY INDIA CONSUMPTION',
     ]);
-    const sectors = all
-      .filter((x: any) => x.index && SECTOR_ALLOWLIST.has(x.index))
-      .map((x: any) => ({
-        name: x.index.replace('NIFTY ', '').replace(' INDEX', ''),
-        value: x.last,
-        pct: x.percentChange,
-        advances: x.advances != null ? Number(x.advances) : undefined,
-        declines: x.declines != null ? Number(x.declines) : undefined,
-      }))
-      .sort((a: any, b: any) => b.pct - a.pct);
-    const result = { sectors, success: true, source: 'nse-live' };
-    cacheSet('market-sectors', result);
-    res.json(result);
-  } catch (e: any) {
-    console.warn('[market/sectors] NSE unavailable, trying Yahoo fallback:', e.message);
-    // Yahoo Finance fallback: verified NSE sector index tickers.
-    // All confirmed to exist on Yahoo Finance (^CNX* series is the standard).
     try {
-      const sectorTickers: [string, string][] = [
+      const data = await fetchNsePath('/api/allIndices');
+      const sectors = normalizeNseSectors(data, SECTOR_ALLOWLIST);
+      if (sectors.length) {
+        const result = { sectors, success: true, source: 'nse-live', sessionDate: sectors[0].date, partial: sectors.length < SECTOR_ALLOWLIST.size };
+        cacheSet('market-sectors', result);
+        return result;
+      }
+    } catch { /* bounded fallback */ }
+    const sectorTickers: [string, string][] = [
         ['IT',                '%5ECNXIT'],        // ^CNXIT  — NIFTY IT
         ['BANK',              '%5ENSEBANK'],       // ^NSEBANK — NIFTY BANK
         ['AUTO',              '%5ECNXAUTO'],       // ^CNXAUTO — NIFTY AUTO
@@ -4674,36 +4656,25 @@ app.get('/api/market/sectors', async (_req, res) => {
         ['MEDIA',             '%5ECNXMEDIA'],      // ^CNXMEDIA — NIFTY MEDIA
         ['PSU BANK',          '%5ECNXPSUBANK'],    // ^CNXPSUBANK — NIFTY PSU BANK
         ['FINANCIAL SERVICES','%5ECNXFINANCE'],    // ^CNXFINANCE — NIFTY FINANCIAL SERVICES
-        ['SMALLCAP 100',      '%5ECNXSC'],         // ^CNXSC — NIFTY SMLCAP 100
         // NOTE: MIDCAP 100 intentionally removed — repeated source of failures.
       ];
-      const settled = await Promise.allSettled(
-        sectorTickers.map(([, ticker]) =>
-          fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=5d`, { headers: BROWSER_HEADERS })
-            .then(r => r.ok ? r.json() : null)
-        )
-      );
-      const sectors = sectorTickers
-        .map(([name], i) => {
-          const r = settled[i];
-          if (r.status !== 'fulfilled' || !r.value) return null;
-          const meta = r.value?.chart?.result?.[0]?.meta;
-          if (!meta || typeof meta.regularMarketPrice !== 'number') return null;
-          const price = meta.regularMarketPrice;
-          const prev = meta.regularMarketPreviousClose ?? meta.previousClose ?? price;
-          const pct = prev ? Number(((price - prev) / prev * 100).toFixed(2)) : 0;
-          return { name, value: Number(price.toFixed(2)), pct };
-        })
-        .filter(Boolean) as any[];
-      const sorted = sectors.sort((a: any, b: any) => b.pct - a.pct);
-      const result = { sectors: sorted, success: sorted.length > 0, source: 'yahoo-fallback' };
-      if (result.success) cacheSet('market-sectors', result);
-      res.json(result);
-    } catch (e2: any) {
-      console.error('[market/sectors] Yahoo fallback also failed:', e2.message);
-      res.json({ sectors: [], success: false });
-    }
-  }
+    const settled = await Promise.allSettled(sectorTickers.map(async ([name,ticker]) => {
+      const data = await scheduleExternalApiCall(async () => {
+        const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=5d`, {
+          headers: BROWSER_HEADERS, signal: AbortSignal.timeout(8000),
+        });
+        if (!response.ok) throw new Error('Yahoo sector unavailable');
+        return response.json();
+      });
+      return normalizeYahooSector(name, decodeURIComponent(ticker), data);
+    }));
+    const valid = settled.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : []);
+    const sectors = latestSession(valid.map(r => ({...r,quoteDate:r.date})), todayIST()).rows.sort((a,b)=>b.pct-a.pct);
+    const result = { sectors, success: sectors.length > 0, source: 'yahoo-fallback', sessionDate: sectors[0]?.date ?? null, partial: true };
+    if (result.success) cacheSet('market-sectors', result);
+    return result;
+  })().finally(() => { sectorPending = null; });
+  res.json(await sectorPending);
 });
 
 // ---------------------------------------------------------------------------
